@@ -2,7 +2,7 @@
 
 from core import db, mail
 from core.mail.base import AGENT
-from core.mail.greeting import first_name, fix_greeting, fix_sign_off
+from core.mail.greeting import first_name, fix_greeting, fix_sign_off, strip_html
 
 
 def test_greeting_uses_the_customer_name_or_none():
@@ -46,3 +46,12 @@ def test_sign_off_added_only_when_missing():
     assert fix_sign_off("Hi,\n\nDone.\n\nBest regards,\n") == "Hi,\n\nDone.\n\nBest regards,\nSales Operations Team"
     for signed in ("Hi,\n\nDone.\n\nBest regards,\nSales Operations Team", "Hi,\n\nDone.\n\nSOPO", ""):
         assert fix_sign_off(signed) == signed
+
+
+def test_html_tags_are_removed_from_plain_text_email():
+    """Real run: 'Your return label number is UPS-RMA-ORD-5555 for the two parts…<br>'."""
+    assert strip_html("Label UPS-RMA-ORD-5555.<br>\n\nThanks") == "Label UPS-RMA-ORD-5555.\n\nThanks"
+    assert strip_html("One<br/>Two</p>Three") == "One\nTwo\nThree"
+    assert strip_html("See <b>this</b> and <a href=\"x\">link</a>.") == "See this and link."
+    for plain in ("Returns within < 30 days.", "a<b and c>d", "Score: 3 < 5 > 1"):
+        assert strip_html(plain) == plain

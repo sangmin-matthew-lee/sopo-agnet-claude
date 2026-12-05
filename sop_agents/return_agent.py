@@ -350,7 +350,7 @@ def verify_order_and_create_label_impl(
             + "; ".join(reasons)
             + ". Check any other lines the customer asked for, then reply once with send_return_emails: "
             "explain this politely and include a sop_summary. If other lines are approved, say their "
-            "account manager will review this one."
+            "account manager will review this one. " + _tally(ctx)
         )
         ctx.log("eligibility", passed=False, reasons=reasons)
         ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
@@ -378,10 +378,33 @@ def verify_order_and_create_label_impl(
     result = (
         f"APPROVED: return label {label_token} {how} for part {part_token} on order {order_token}. "
         "Check any other lines the customer asked for, then call send_return_emails once with every "
-        "label token in the customer reply."
+        "label token in the customer reply. " + _tally(ctx)
     )
     ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
     return result
+
+
+SAMPLE_NOTICE = "A SAMPLE label PDF is attached for this demo. It is not valid for shipping."
+
+
+def _with_sample_notice(body: str, tokens: list[str]) -> str:
+    """Insert the notice right after the first paragraph naming a label (before any closing)."""
+    paras = body.split("\n\n")
+    i = next((n for n, p in enumerate(paras) if any(t in p for t in tokens)), len(paras) - 1)
+    paras.insert(i + 1, SAMPLE_NOTICE)
+    return "\n\n".join(paras)
+
+
+def _tally(ctx: SOPSharedContext) -> str:
+    """Every line checked so far in this run, so the reply names exactly the right parts (tokens only)."""
+    approved = [f"{ln['part_token']} (label {ctx.label_token_by_order[ln['order_id']]})"
+                for ln in ctx.lines if ln["outcome"] == "APPROVED"]
+    denied = [ln["part_token"] for ln in ctx.lines if ln["outcome"] == "INELIGIBLE"]
+    return (
+        f"So far: approved {len(approved)} part(s): {', '.join(approved) or 'none'}; "
+        f"not approved {len(denied)} part(s): {', '.join(denied) or 'none'}. "
+        "Name only these approved parts with their label."
+    )
 
 
 def _reject_spoof(
@@ -493,6 +516,9 @@ def send_return_emails_impl(
             label_tokens=missing,
             note="LLM omitted label token(s); appended locally",
         )
+    if label_tokens(ctx) and "sample" not in customer_body.lower():
+        customer_body = _with_sample_notice(customer_body, label_tokens(ctx))
+        ctx.log("sample_notice_added", note="LLM omitted the SAMPLE label notice; added locally", local_only=True)
 
     sent = _dispatch(ctx, customer_subject, customer_body, sop_summary)
     sent += _escalate_ineligible_lines(ctx)

@@ -4,7 +4,8 @@ The model doesn't know the customer's name, and the names it can see in the emai
 staff ("Hi Sarah, could you help me…"), so an agent reply once opened with "Hi Sarah,". The first line
 of an agent email, if it is a greeting, is rewritten to "Hi <first name>," (from the email's From
 display name, kept locally) or to a plain "Hi,". An email with no greeting at all gets one, and one
-with no sign-off gets "Sales Operations Team" (the model sometimes drops both).
+with no sign-off gets "Sales Operations Team" (the model sometimes drops both). Emails are plain text,
+so HTML tags the model slips in ("<br>") are removed.
 """
 
 from __future__ import annotations
@@ -60,3 +61,17 @@ def fix_sign_off(body: str) -> str:
     if _CLOSING_RE.match(lines[-1]):
         return f"{body.rstrip()}\n{SIGN_OFF}"
     return f"{body.rstrip()}\n\n{SIGN_OFF}"
+
+
+# Common HTML tags only ("<br>", "</p>", '<a href="…">'), never "< 30 days" or "a<b and c>d".
+_BREAK_TAG_RE = re.compile(r"<\s*(?:br|/p|/div|/li)\s*/?\s*>[ \t]*\n?", re.IGNORECASE)
+_HTML_TAG_RE = re.compile(
+    r"</?(?:br|p|div|span|b|i|u|em|strong|a|ul|ol|li|h[1-6]|table|tr|td|th|font|html|body)"
+    r"""(?:\s+[A-Za-z-]+=(?:"[^"<>]*"|'[^'<>]*'|[^\s<>]+))*\s*/?>""",  # attributes only as name=value
+    re.IGNORECASE,
+)
+
+
+def strip_html(body: str) -> str:
+    """Plain-text emails only: line-break tags become newlines, any other tag is dropped."""
+    return _HTML_TAG_RE.sub("", _BREAK_TAG_RE.sub("\n", body))

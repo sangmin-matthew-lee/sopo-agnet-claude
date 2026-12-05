@@ -132,7 +132,7 @@ def test_scenario_1_happy_path_messy_regex(client, stub):
     out = send(client, "Hi, I'd like to return ab - 1234 from ord/9988, it's defective.\n\nBest regards,\nJohn")
     assert out["status"] == "RETURN_LABEL_ISSUED" and out["route"] == "C_RETURN_AGENT"
     assert stub["jev_inputs"] == ["Hi, I'd like to return <PART_TOKEN_1> from <ORDER_TOKEN_1>, it's defective."]
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nPlease attach UPS-RMA-ORD-9988 to AB-1234.\n\nSales Operations Team"
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nPlease attach UPS-RMA-ORD-9988 to AB-1234.\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team"
     assert db.find_order("ORD-9988", "AB-1234")["return_label"] == "UPS-RMA-ORD-9988"
     t = db.load_thread("th-1")
     assert t["vault"]["<LABEL_TOKEN_1>"] == "UPS-RMA-ORD-9988" and t["thread_status"] == "RETURN_LABEL_ISSUED"
