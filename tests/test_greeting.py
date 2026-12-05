@@ -2,7 +2,7 @@
 
 from core import db, mail
 from core.mail.base import AGENT
-from core.mail.greeting import first_name, fix_greeting
+from core.mail.greeting import first_name, fix_greeting, fix_sign_off
 
 
 def test_greeting_uses_the_customer_name_or_none():
@@ -37,4 +37,12 @@ def test_sandbox_agent_reply_drops_a_staff_name_but_staff_replies_keep_theirs(db
     mail.send("t1", "CUSTOMER_INBOX", "john@acmecorp.com", "Re", "Hi John,\n\nSarah here.", db_path,
               author="Sarah Kim (Account Manager)")
     bodies = [e["body"] for e in sorted(db.list_emails(db_path), key=lambda e: e["id"])]
-    assert bodies == ["Hi,\n\nDone.", "Hi John,\n\nSarah here."]
+    assert bodies == ["Hi,\n\nDone.\n\nSales Operations Team", "Hi John,\n\nSarah here."]  # staff replies: untouched
+
+
+def test_sign_off_added_only_when_missing():
+    assert fix_sign_off("Hi,\n\nYour label is ready.") == "Hi,\n\nYour label is ready.\n\nSales Operations Team"
+    assert fix_sign_off("Hi,\n\nDone.\n\nThank you!") == "Hi,\n\nDone.\n\nThank you!\nSales Operations Team"
+    assert fix_sign_off("Hi,\n\nDone.\n\nBest regards,\n") == "Hi,\n\nDone.\n\nBest regards,\nSales Operations Team"
+    for signed in ("Hi,\n\nDone.\n\nBest regards,\nSales Operations Team", "Hi,\n\nDone.\n\nSOPO", ""):
+        assert fix_sign_off(signed) == signed

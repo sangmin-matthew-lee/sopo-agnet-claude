@@ -3,7 +3,8 @@
 The model doesn't know the customer's name, and the names it can see in the email are usually our own
 staff ("Hi Sarah, could you help me…"), so an agent reply once opened with "Hi Sarah,". The first line
 of an agent email, if it is a greeting, is rewritten to "Hi <first name>," (from the email's From
-display name, kept locally) or to a plain "Hi,". An email with no greeting at all gets one.
+display name, kept locally) or to a plain "Hi,". An email with no greeting at all gets one, and one
+with no sign-off gets "Sales Operations Team" (the model sometimes drops both).
 """
 
 from __future__ import annotations
@@ -38,3 +39,24 @@ def fix_greeting(body: str, name: str | None) -> str:
     if _OPENS_WITH_GREETING.match(lines[i].strip()):  # "Hi, I checked your order…": leave it
         return body
     return f"{greeting}\n\n{body.lstrip()}"
+
+
+SIGN_OFF = "Sales Operations Team"
+# Already signed by us (agent sign-off, holding replies' "SOPO").
+_SIGNED_RE = re.compile(r"\b(sales operations team|sopo|axmatt supply)\b", re.IGNORECASE)
+# A closing line the sign-off goes right under: "Thank you,", "Best regards", "Thanks!".
+_CLOSING_RE = re.compile(
+    r"^(?:thanks|thank you|many thanks|best|best regards|kind regards|regards|sincerely|cheers|warm regards)"
+    r"(?:\s+[A-Za-z]+){0,3}\s*[,.!]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def fix_sign_off(body: str) -> str:
+    """Add our sign-off unless one of the last lines already carries it."""
+    lines = [ln.strip() for ln in body.rstrip().split("\n")]
+    if not any(lines) or any(_SIGNED_RE.search(ln) for ln in lines[-3:]):
+        return body
+    if _CLOSING_RE.match(lines[-1]):
+        return f"{body.rstrip()}\n{SIGN_OFF}"
+    return f"{body.rstrip()}\n\n{SIGN_OFF}"
