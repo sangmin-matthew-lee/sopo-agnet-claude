@@ -55,8 +55,9 @@ class SOPSharedContext:
     locked: bool = (
         False  # set after a security rejection; blocks further outbound customer mail
     )
-    label_token: str | None = None  # token of the label issued/reused in this run
-    label_pdf: mail.Attachment | None = None  # the sample label sent with the approval email (local only)
+    labels: dict[str, str] = field(default_factory=dict)  # order_id -> RMA label approved in this run (local)
+    lines: list[dict[str, Any]] = field(default_factory=list)  # outcome of each checked line in this run
+    requested_parts: set[str] = field(default_factory=set)  # PART tokens in this email: check each one
     verify_attempted: bool = False  # ownership/eligibility check has run in this turn
     customer_message: str = ""  # cleaned (unmasked) text of this email: escalations and the engineer's invite
     return_state: str | None = None  # DENIED | LABEL_ISSUED, saved to thread_vaults.return_state
@@ -103,11 +104,36 @@ def _send(
     )
 
 
+def label_tokens(ctx: SOPSharedContext) -> list[str]:
+    """Tokens of the RMA labels approved in this run, in issue order."""
+    found = []
+    for label in ctx.labels.values():
+        tok = next((t for t, v in ctx.vault.items() if v == label and t.startswith("<LABEL_TOKEN_")), None)
+        if tok and tok not in found:
+            found.append(tok)
+    return found
+
+
+def label_pdfs(ctx: SOPSharedContext) -> tuple[mail.Attachment, ...]:
+    """One sample label per RMA approved in this run, listing every line returned under it (local only)."""
+    return tuple(
+        mail.Attachment(
+            labels.filename(order_id),
+            "application/pdf",
+            labels.sample_return_label_pdf(
+                label, order_id, db.rma_lines(label, ctx.db_path), ctx.customer_email, db.now_iso()[:10]
+            ),
+        )
+        for order_id, label in ctx.labels.items()
+    )
+
+
 def _dispatch(
     ctx: SOPSharedContext, customer_subject: str, customer_body: str, sop_summary: str
 ) -> list[int]:
     """Token de-masking happens here, locally, right before the emails are written."""
     subject = unmask_text(customer_subject, ctx.vault)
+    pdfs = label_pdfs(ctx)
     sent = [
         _send(
             ctx,
@@ -115,9 +141,11 @@ def _dispatch(
             ctx.customer_email,
             subject,
             unmask_text(customer_body, ctx.vault),
-            (ctx.label_pdf,) if ctx.label_pdf else (),  # the sample label goes to the customer only
+            pdfs,  # the sample labels go to the customer only
         )
     ]
+    if pdfs:
+        ctx.log("label_attached", attachments=[a.filename for a in pdfs], local_only=True)
     if sop_summary.strip():
         sent.append(
             _send(
@@ -129,6 +157,28 @@ def _dispatch(
             )
         )
     return sent
+
+
+def _escalate_ineligible_lines(ctx: SOPSharedContext) -> int | None:
+    """Partial approval: labels went out for the eligible lines; the rest go to the account manager."""
+    denied = [ln for ln in ctx.lines if ln["outcome"] == "INELIGIBLE"]
+    if not denied or not ctx.labels:
+        return None
+    rows = "\n".join(
+        f"- {ln['order_id']} / {ln['part_number']} × {ln['quantity']}: {'; '.join(ln['reasons'])}" for ln in denied
+    )
+    approved = ", ".join(f"{ln['order_id']} / {ln['part_number']}" for ln in ctx.lines if ln["outcome"] == "APPROVED")
+    return _send(
+        ctx,
+        SOP_EMPLOYEE_INBOX,
+        ctx.sop_owner_email,
+        f"[ESCALATION] Return lines not eligible: {ctx.customer_email}",
+        (
+            f"{ctx.customer_email} asked to return several lines on thread {ctx.thread_id}.\n"
+            f"Labels were issued for: {approved}.\n\n"
+            f"These lines were NOT approved automatically and need your decision:\n{rows}"
+        ),
+    )
 
 
 # -----------privacy guard before OpenAI-----------
@@ -180,6 +230,24 @@ def guard_tool_result(ctx: SOPSharedContext, tool: str, text: str) -> str:
 # -----------tools-----------
 
 
+def _find_line(
+    ctx: SOPSharedContext, order_id: str, part_number: str
+) -> tuple[dict[str, Any] | None, str]:
+    """The sender's order line. If the agent paired the part with the wrong order, try the other orders
+    named in this thread (the vault doesn't record which part belongs to which order)."""
+    order = db.find_order_for_customer(order_id, part_number, ctx.customer_email, ctx.db_path)
+    if order is not None or db.find_order(order_id, part_number, ctx.db_path) is not None:
+        return order, order_id
+    for tok in tokens_of(ctx.vault, "ORDER"):
+        other = ctx.vault[tok]
+        if other == order_id:
+            continue
+        order = db.find_order_for_customer(other, part_number, ctx.customer_email, ctx.db_path)
+        if order is not None:
+            return order, other
+    return None, order_id
+
+
 def verify_order_and_create_label_impl(
     ctx: SOPSharedContext, order_token: str, part_token: str, quantity: int = 1
 ) -> str:
@@ -204,6 +272,7 @@ def verify_order_and_create_label_impl(
             f"MISSING_INFO: unknown or missing {' and '.join(missing)} token. "
             "Ask the customer for it with send_return_emails(request_missing_info=true)."
         )
+        ctx.lines.append({"part_token": part_token, "outcome": "MISSING_INFO"})
         ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
         return result
 
@@ -217,9 +286,7 @@ def verify_order_and_create_label_impl(
     )
 
     # Pillar 4 — 3-way anti-spoofing check.
-    order = db.find_order_for_customer(
-        order_id, part_number, ctx.customer_email, ctx.db_path
-    )
+    order, matched_order = _find_line(ctx, order_id, part_number)
     if order is None:
         existing = db.find_order(order_id, part_number, ctx.db_path)
         if existing is not None:
@@ -228,10 +295,16 @@ def verify_order_and_create_label_impl(
             f"NOT_FOUND: no order matches {order_token} with part {part_token}. "
             "Ask the customer to double-check both values (request_missing_info=true)."
         )
+        ctx.lines.append({"part_token": part_token, "outcome": "NOT_FOUND"})
         ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
         return result
+    if matched_order != order_id:
+        order_token = add_to_vault(ctx.vault, "ORDER", matched_order)
+        order_id = matched_order
+        ctx.log("line_repaired", part_token=part_token, order_token=order_token, local_only=True)
 
     ctx.sop_owner_email = order["sop_owner_email"]
+    line = {"order_id": order_id, "part_number": part_number, "part_token": part_token, "quantity": quantity}
 
     # Pillar 5 — eligibility engine.
     reasons = []
@@ -247,13 +320,17 @@ def verify_order_and_create_label_impl(
             f"requested quantity {quantity} exceeds purchased quantity {order['purchased_qty']}"
         )
     if reasons:
-        ctx.thread_status = RETURN_DENIED
-        ctx.return_state = RETURN_DENIED_STATE
+        ctx.lines.append({**line, "outcome": "INELIGIBLE", "reasons": reasons})
+        if not ctx.labels:  # nothing approved (yet) in this run
+            ctx.thread_status = RETURN_DENIED
+            ctx.return_state = RETURN_DENIED_STATE
         ctx.return_note = "; ".join(reasons)
         result = (
             f"INELIGIBLE: return for {part_token} on {order_token} denied: "
             + "; ".join(reasons)
-            + ". Politely explain this to the customer and notify SOP via send_return_emails."
+            + ". Check any other lines the customer asked for, then reply once with send_return_emails: "
+            "explain this politely and include a sop_summary. If other lines are approved, say their "
+            "account manager will review this one."
         )
         ctx.log("eligibility", passed=False, reasons=reasons)
         ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
@@ -262,38 +339,25 @@ def verify_order_and_create_label_impl(
         "eligibility", passed=True, days_since_delivery=round(age, 1), quantity=quantity
     )
 
-    # Pillar 6B — DB idempotency.
+    # Pillar 6B — DB idempotency. One RMA per order: a later line of the same order joins it.
+    rma = db.order_rma(order_id, ctx.db_path)
     if order["status"] == "RETURN_INITIATED" and order["return_label"]:
-        label = order["return_label"]
-        reused = True
+        label, how = order["return_label"], "already existed and was reused"
     else:
-        label = f"UPS-RMA-{order_id}"
-        db.set_return_label(order_id, part_number, label, ctx.db_path)
-        reused = False
+        label = rma or f"UPS-RMA-{order_id}"
+        how = "was added to the existing return for this order" if rma else "was created"
+        db.set_return_label(order_id, part_number, label, ctx.db_path, quantity)
     label_token = add_to_vault(ctx.vault, "LABEL", label)
-    ctx.label_token = label_token
-    ctx.label_pdf = mail.Attachment(
-        labels.filename(order_id),
-        "application/pdf",
-        labels.sample_return_label_pdf(
-            label, order_id, part_number, quantity, ctx.customer_email, db.now_iso()[:10]
-        ),
-    )
+    ctx.labels[order_id] = label
+    ctx.lines.append({**line, "outcome": "APPROVED"})
     ctx.thread_status = RETURN_LABEL_ISSUED
     ctx.return_state = RETURN_ISSUED_STATE
-    ctx.log(
-        "label",
-        label_token=label_token,
-        label=label,
-        reused=reused,
-        attachment=ctx.label_pdf.filename,
-        local_only=True,
-    )
+    ctx.log("label", label_token=label_token, label=label, how=how, local_only=True)
 
-    verb = "already existed and was reused" if reused else "was created"
     result = (
-        f"APPROVED: return label {label_token} {verb} for part {part_token} on order {order_token}. "
-        "Now call send_return_emails with the label token in the customer reply."
+        f"APPROVED: return label {label_token} {how} for part {part_token} on order {order_token}. "
+        "Check any other lines the customer asked for, then call send_return_emails once with every "
+        "label token in the customer reply."
     )
     ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
     return result
@@ -377,18 +441,35 @@ def send_return_emails_impl(
         ctx.log("tool_result", tool="send_return_emails", result=result)
         return result
 
-    # Deterministic backstop: an approved return email must always carry the label number.
-    if ctx.label_token and ctx.label_token not in customer_body:
+    # Every part named in this email must be checked before we answer (bulk returns).
+    checked = {ln.get("part_token") for ln in ctx.lines}
+    unchecked = sorted(ctx.requested_parts - checked)
+    if ctx.verify_attempted and unchecked and tokens_of(ctx.vault, "ORDER") and not request_missing_info:
+        result = (
+            f"BLOCKED: the customer also asked about {', '.join(unchecked)}; call verify_order_and_create_label "
+            "for each of them (with its order token) first. No emails were sent."
+        )
+        ctx.log("guard", rule="check_every_line", unchecked=unchecked, local_only=True)
+        ctx.log("tool_result", tool="send_return_emails", result=result)
+        return result
+
+    # Deterministic backstop: an approved return email must always carry every label number.
+    missing = [t for t in label_tokens(ctx) if t not in customer_body]
+    if missing:
         customer_body = (
-            customer_body.rstrip() + f"\n\nYour return label number: {ctx.label_token}"
+            customer_body.rstrip()
+            + f"\n\nYour return label number{'s' if len(missing) > 1 else ''}: {', '.join(missing)}"
         )
         ctx.log(
             "label_appended",
-            label_token=ctx.label_token,
-            note="LLM omitted the label token; appended locally",
+            label_tokens=missing,
+            note="LLM omitted label token(s); appended locally",
         )
 
     sent = _dispatch(ctx, customer_subject, customer_body, sop_summary)
+    partial = _escalate_ineligible_lines(ctx)
+    if partial is not None:
+        sent.append(partial)
 
     if request_missing_info:
         ctx.thread_status = AWAITING_CUSTOMER_INFO
@@ -509,12 +590,15 @@ Procedure:
 1. Look at the customer's message and the list of known tokens for this thread.
 2. If an <ORDER_TOKEN_N> or a <PART_TOKEN_N> is missing, call send_return_emails with
    request_missing_info=true, politely asking ONLY for what is missing, then stop.
-3. If both are known, call verify_order_and_create_label once (quantity=1 unless stated).
-4. Act on its result:
-   - APPROVED: call send_return_emails with a short friendly reply. customer_body MUST contain the
-     label token verbatim (e.g. "Your return label number is <LABEL_TOKEN_1>.") and tell the customer
-     that a SAMPLE label PDF is attached for this demo and is not valid for shipping. Never call it a
-     real or valid label. Include a one-line sop_summary.
+3. If both are known, call verify_order_and_create_label once per part the customer wants to return
+   (pair each part with its order; quantity=1 unless stated). A bulk return means one call per part.
+4. Act on the results, then reply ONCE:
+   - APPROVED: call send_return_emails with a short friendly reply. customer_body MUST contain every
+     label token verbatim (e.g. "Your return label number is <LABEL_TOKEN_1>."; parts from the same
+     order share one label) and tell the customer that a SAMPLE label PDF is attached for this demo and
+     is not valid for shipping. Never call it a real or valid label. Include a one-line sop_summary.
+   - Some APPROVED, some INELIGIBLE: one reply with the labels for the approved parts, a short reason for
+     each part that wasn't approved, and that their account manager will review those.
    - INELIGIBLE: call send_return_emails explaining the reason politely (name the 30-day return
      window when that is the reason) and say the account manager can review exceptions; include a
      sop_summary.
@@ -540,6 +624,10 @@ def build_return_agent(model: str | Model | None = None) -> Agent[SOPSharedConte
     )
 
 
+def requested_parts(masked_text: str) -> set[str]:
+    return {m.group(0) for m in TOKEN_RE.finditer(masked_text) if m.group(1) == "PART"}
+
+
 def build_agent_input(masked_text: str, vault: dict[str, str]) -> str:
     """Masked message + token *names* (never values) known for this thread."""
     known = {k: tokens_of(vault, k) for k in ("ORDER", "PART", "LABEL")}
@@ -558,11 +646,13 @@ async def run_return_agent(
     model: str | Model | None = None,
     session_db_path: str | None = None,
 ) -> dict[str, Any]:
+    ctx.requested_parts = requested_parts(masked_text)
     return await run_agent(
         build_return_agent(model),
         ctx,
         build_agent_input(masked_text, ctx.vault),
         session_db_path=session_db_path,
+        max_turns=20,  # a bulk return checks each line, then replies once
     )
 
 

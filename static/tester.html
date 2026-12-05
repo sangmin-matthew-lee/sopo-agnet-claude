@@ -91,6 +91,10 @@
                             class="order-btn bg-slate-600 hover:bg-slate-500 text-white rounded-lg py-2 text-xs font-semibold">
                             ＋ 주문 만들기<br /><span class="font-normal">배송 45일 전 · 30일 반품 기간 초과</span>
                         </button>
+                        <button data-order="multi"
+                            class="order-btn col-span-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg py-2 text-xs font-semibold">
+                            ＋ 여러 부품 주문 만들기 (일괄 반품 테스트)<br /><span class="font-normal">부품 3개 · 2개 반품 가능, 1개 30일 기간 초과</span>
+                        </button>
                     </div>
                 </div>
 
@@ -267,6 +271,11 @@
                 const late = orders.find((o) => ageDays(o.delivered_at) > 30);
                 const o1 = ok || { order_id: "ORD-XXXXX", part_number: "XX-0000" };
                 const o2 = late || { order_id: "ORD-XXXXX", part_number: "XX-0000" };
+                // A multi-part order: the first order id that has 2+ lines.
+                const byOrder = {};
+                orders.forEach((o) => (byOrder[o.order_id] = [...(byOrder[o.order_id] || []), o]));
+                const multi = Object.values(byOrder).find((ls) => ls.length > 1);
+                const parts = multi ? multi.map((o) => o.part_number) : ["XX-0000", "XX-0001", "XX-0002"];
                 return [
                     {
                         title: "① 반품 요청",
@@ -286,6 +295,20 @@
                         need: late ? "" : "‘배송 45일 전’ 주문을 먼저 만드세요",
                         subject: "Return request",
                         body: `Hi,\n\nPlease send me a return label for ${o2.part_number} from order ${o2.order_id}.\n\nThanks`,
+                    },
+                    {
+                        title: "③-2 거절 후 이의 제기 (담당자 연결)",
+                        need: late ? "" : "‘배송 45일 전’ 주문을 먼저 만드세요",
+                        subject: "",
+                        body: "It arrived three weeks late and the housing was cracked, so I couldn't return it in time. Is there someone who can help me?",
+                        hint: "③에서 받은 거절 메일에 답장으로 보내세요. 엔지니어 미팅이 아니라 담당 AM에게 넘어가야 합니다.",
+                    },
+                    {
+                        title: "③-3 여러 부품 일괄 반품",
+                        need: multi ? "" : "‘여러 부품 주문 만들기’를 먼저 누르세요",
+                        subject: "Bulk return request",
+                        body: `Hi,\n\nWe'd like to return these parts from order ${multi ? multi[0].order_id : "ORD-XXXXX"}:\n${parts.map((p) => `- ${p} x1`).join("\n")}\n\nThanks`,
+                        hint: "같은 주문의 부품은 반품번호(RMA) 1개와 라벨 PDF 1장으로 묶입니다. 기간이 지난 부품은 담당 AM에게 넘어갑니다.",
                     },
                     {
                         title: "④ 기술지원 미팅 요청",

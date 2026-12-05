@@ -193,7 +193,7 @@ def test_label_not_duplicated_when_present(db_path):
 def test_instructions_describe_the_sample_attachment():
     from sop_agents.return_agent import RETURN_AGENT_INSTRUCTIONS
     assert "SAMPLE label PDF is attached" in RETURN_AGENT_INSTRUCTIONS
-    assert "not valid for shipping" in RETURN_AGENT_INSTRUCTIONS and "MUST contain the" in RETURN_AGENT_INSTRUCTIONS
+    assert "not valid for shipping" in RETURN_AGENT_INSTRUCTIONS and "MUST contain every" in RETURN_AGENT_INSTRUCTIONS
 
 
 def test_approved_return_attaches_a_sample_label_pdf_for_the_customer_only(db_path):
@@ -218,7 +218,8 @@ def test_no_label_pdf_without_an_approved_return(db_path, email, vault):
     ctx = ctx_for(db_path, email=email, vault=vault)
     verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
     send_return_emails_impl(ctx, "Your return", "Sorry.", "Denied.", False)
-    assert ctx.label_pdf is None
+    from sop_agents.return_agent import label_pdfs
+    assert ctx.labels == {} and label_pdfs(ctx) == ()
     assert all(e["attachments"] == [] for e in db.list_emails(db_path))
 
 
@@ -301,3 +302,132 @@ async def test_tool_result_leak_aborts_the_run(db_path, monkeypatch):
         await run_return_agent(ctx_for(db_path), "Return <PART_TOKEN_1> from <ORDER_TOKEN_1>", model=model)
     assert isinstance(err.value.__cause__, PIILeakError)
     assert model.calls == 1  # the leaking result was never sent back to the model
+
+
+# ------------------------------------------------------- bulk returns (one RMA per order)
+
+def _add_line(db_path, order_id, part, days=5, qty=2, email="john@acmecorp.com"):
+    with db.get_conn(db_path) as conn:
+        conn.execute(
+            "INSERT INTO orders (order_id, part_number, customer_email, sop_owner_email, purchased_qty, status, "
+            "delivered_at, return_label) VALUES (?,?,?,?,?, 'DELIVERED', ?, NULL)",
+            (order_id, part, email, db.AM_JOHN, qty, db._days_ago(days)),
+        )
+
+
+def _pdf(db_path, email):
+    return [db.get_attachment(a["id"], db_path)["data"] for a in email["attachments"]]
+
+
+def test_two_parts_from_one_order_share_one_rma_and_one_pdf(db_path):
+    _add_line(db_path, "ORD-9988", "XY-2222")
+    ctx = ctx_for(db_path, vault={**VAULT, "<PART_TOKEN_2>": "XY-2222"})
+    ctx.requested_parts = {"<PART_TOKEN_1>", "<PART_TOKEN_2>"}
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 2).startswith("APPROVED")
+    out = verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_2>", 1)
+    assert out.startswith("APPROVED") and "<LABEL_TOKEN_1>" in out
+    assert db.rma_lines("UPS-RMA-ORD-9988", db_path) == [("AB-1234", 2), ("XY-2222", 1)]
+    send_return_emails_impl(ctx, "Your return", "Label: <LABEL_TOKEN_1>.", "Approved.", False)
+    [cust] = inbox(db_path, "CUSTOMER_INBOX")
+    [pdf] = _pdf(db_path, cust)
+    assert b"AB-1234" in pdf and b"XY-2222" in pdf
+    assert ctx.thread_status == "RETURN_LABEL_ISSUED" and ctx.return_state == "LABEL_ISSUED"
+
+
+def test_parts_from_two_orders_get_two_rmas_and_two_pdfs(db_path):
+    _add_line(db_path, "ORD-4444", "XY-2222")
+    vault = {**VAULT, "<ORDER_TOKEN_2>": "ORD-4444", "<PART_TOKEN_2>": "XY-2222"}
+    ctx = ctx_for(db_path, vault=vault)
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_2>", "<PART_TOKEN_2>", 1)
+    send_return_emails_impl(ctx, "Your returns", "Labels attached.", "", False)
+    [cust] = inbox(db_path, "CUSTOMER_INBOX")
+    assert [a["filename"] for a in cust["attachments"]] == [
+        "SAMPLE-return-label-ORD-9988.pdf", "SAMPLE-return-label-ORD-4444.pdf"]
+    assert cust["body"].endswith("Your return label numbers: UPS-RMA-ORD-9988, UPS-RMA-ORD-4444")
+
+
+def test_part_paired_with_wrong_order_is_matched_to_its_own_order(db_path):
+    _add_line(db_path, "ORD-4444", "XY-2222")
+    vault = {**VAULT, "<ORDER_TOKEN_2>": "ORD-4444", "<PART_TOKEN_2>": "XY-2222"}
+    ctx = ctx_for(db_path, vault=vault)
+    out = verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_2>", 1)  # wrong order
+    assert out.startswith("APPROVED") and "<ORDER_TOKEN_2>" in out
+    assert db.find_order("ORD-4444", "XY-2222", db_path)["return_label"] == "UPS-RMA-ORD-4444"
+
+
+def test_partial_eligibility_labels_good_lines_and_escalates_the_rest(db_path):
+    """Seed ORD-5555: GH-3456 delivered 8 days ago, JK-7890 45 days ago."""
+    vault = {"<ORDER_TOKEN_1>": "ORD-5555", "<PART_TOKEN_1>": "GH-3456", "<PART_TOKEN_2>": "JK-7890"}
+    ctx = ctx_for(db_path, vault=vault)
+    ctx.requested_parts = {"<PART_TOKEN_1>", "<PART_TOKEN_2>"}
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1).startswith("APPROVED")
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_2>", 1).startswith("INELIGIBLE")
+    assert ctx.thread_status == "RETURN_LABEL_ISSUED"  # a later denial doesn't undo the approval
+    send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>; <PART_TOKEN_2> is past the window.",
+                            "Partial return.", False)
+    [cust] = inbox(db_path, "CUSTOMER_INBOX")
+    assert [a["filename"] for a in cust["attachments"]] == ["SAMPLE-return-label-ORD-5555.pdf"]
+    [pdf] = _pdf(db_path, cust)
+    assert b"GH-3456" in pdf and b"JK-7890" not in pdf
+    esc = [e for e in inbox(db_path, "SOP_EMPLOYEE_INBOX") if "[ESCALATION]" in e["subject"]]
+    assert len(esc) == 1 and esc[0]["recipient_email"] == db.AM_JOHN
+    assert "JK-7890" in esc[0]["body"] and "30-day return window" in esc[0]["body"]
+    assert db.find_order("ORD-5555", "JK-7890", db_path)["return_label"] is None
+
+
+def test_all_lines_ineligible_is_a_plain_denial_without_extra_escalation(db_path):
+    vault = {"<ORDER_TOKEN_1>": "ORD-5555", "<PART_TOKEN_1>": "JK-7890"}
+    ctx = ctx_for(db_path, vault=vault)
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    send_return_emails_impl(ctx, "Your return", "Sorry.", "Denied.", False)
+    assert ctx.thread_status == "RETURN_DENIED" and ctx.return_state == "DENIED"
+    assert not [e for e in inbox(db_path, "SOP_EMPLOYEE_INBOX") if "[ESCALATION]" in e["subject"]]
+
+
+def test_later_part_of_same_order_joins_the_existing_rma(db_path):
+    _add_line(db_path, "ORD-9988", "XY-2222")
+    first = ctx_for(db_path, thread_id="t1")
+    verify_order_and_create_label_impl(first, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    later = ctx_for(db_path, vault={"<ORDER_TOKEN_1>": "ORD-9988", "<PART_TOKEN_1>": "XY-2222"}, thread_id="t2")
+    out = verify_order_and_create_label_impl(later, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    assert "added to the existing return" in out
+    assert db.rma_lines("UPS-RMA-ORD-9988", db_path) == [("AB-1234", 1), ("XY-2222", 1)]
+
+
+def test_spoofed_line_in_a_bulk_return_locks_the_thread(db_path):
+    vault = {**VAULT, "<ORDER_TOKEN_2>": "ORD-7777", "<PART_TOKEN_2>": "EF-9012"}  # ORD-7777 is mary's
+    ctx = ctx_for(db_path, vault=vault)
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_2>", "<PART_TOKEN_2>", 1).startswith("REJECTED")
+    assert ctx.locked and ctx.thread_status == "ESCALATED_TO_HUMAN"
+    assert send_return_emails_impl(ctx, "x", "y", "", False).startswith("SKIPPED")
+
+
+def test_reply_blocked_until_every_requested_part_is_checked(db_path):
+    _add_line(db_path, "ORD-9988", "XY-2222")
+    ctx = ctx_for(db_path, vault={**VAULT, "<PART_TOKEN_2>": "XY-2222"})
+    ctx.requested_parts = {"<PART_TOKEN_1>", "<PART_TOKEN_2>"}
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    out = send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False)
+    assert out.startswith("BLOCKED") and "<PART_TOKEN_2>" in out
+    assert inbox(db_path, "CUSTOMER_INBOX") == []
+
+
+async def test_bulk_return_end_to_end_with_scripted_model(db_path):
+    vault = {"<ORDER_TOKEN_1>": "ORD-5555", "<PART_TOKEN_1>": "GH-3456", "<PART_TOKEN_2>": "JK-7890"}
+    ctx = ctx_for(db_path, vault=vault)
+    model = ScriptedModel([
+        ("tool", "verify_order_and_create_label",
+         {"order_token": "<ORDER_TOKEN_1>", "part_token": "<PART_TOKEN_1>", "quantity": 2}),
+        ("tool", "verify_order_and_create_label",
+         {"order_token": "<ORDER_TOKEN_1>", "part_token": "<PART_TOKEN_2>", "quantity": 1}),
+        ("tool", "send_return_emails", {
+            "customer_subject": "Your return", "customer_body": "Hi,\n\nLabel: <LABEL_TOKEN_1>.",
+            "sop_summary": "Partial.", "request_missing_info": False}),
+        ("text", "done"),
+    ])
+    await run_return_agent(ctx, "Return <PART_TOKEN_1> x2 and <PART_TOKEN_2> from <ORDER_TOKEN_1>.",
+                           model=model, session_db_path=db_path)
+    assert ctx.thread_status == "RETURN_LABEL_ISSUED"
+    assert db.rma_lines("UPS-RMA-ORD-5555", db_path) == [("GH-3456", 2)]
