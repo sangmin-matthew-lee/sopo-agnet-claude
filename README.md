@@ -9,7 +9,7 @@
 - 샌드박스: `https://sopo-458673453909.us-west1.run.app/?code=<패스코드>` (패스코드는 따로 전달)
 - 테스터 등록: https://sopo-458673453909.us-west1.run.app/tester (초대 코드 필요)
 - 인스턴스 설정: 최소 0개, 최대 1개(`--min-instances=0 --max-instances=1`). 요청이 없으면 인스턴스가 0개로 줄고, 다음 요청 때 다시 켜집니다(첫 응답이 조금 느릴 수 있음).
-- DB는 인스턴스 안의 SQLite라서 재배포하거나, 한동안(보통 약 15분) 요청이 없어 인스턴스가 꺼지거나, 인스턴스가 교체되면 초기화됩니다. 이때는 `/tester`에서 다시 등록하고 주문을 새로 만들어야 합니다.
+- DB는 인스턴스 안의 SQLite이고, [Litestream](https://litestream.io)이 변경 사항을 약 1초마다 GCS 버킷에 복제합니다. 인스턴스가 다시 켜지면 버킷에서 복원하므로, 재배포·유휴 종료(약 15분)·인스턴스 교체 뒤에도 테스터 등록, 주문, 이메일 스레드가 유지됩니다. 강제 종료 직전 약 1초 안의 쓰기는 잃을 수 있습니다. 설정 방법은 아래 8번을 보세요.
 
 <details>
 <summary><b>1. 기술 정보: 준비물 · 로컬 실행 · 샌드박스 사용법</b></summary>
@@ -359,5 +359,49 @@ AM·엔지니어 주소로 직접 보낸 메일:
 - 무시된 메일(등록 안 된 발신자, 자동 응답)도 할당량을 씁니다. AM·엔지니어에게 보낸 메일은 발송 1통 + 다시 수신 1통으로 2통이 듭니다.
 - 상단 배지: `오늘 남은 이메일: N / 100 · 이번 달: M / 3,000 · 약 K개 시나리오 가능`. 서버는 Resend의 실제 사용량(`GET /usage`, 발송 응답의 `x-resend-daily-quota` 헤더)을 우선 쓰고, 없으면 로컬 기록으로 계산합니다. K는 최근 스레드의 평균 사용량으로 나눈 값입니다(데이터가 없으면 반품 5통·기술지원 7통 기준).
 - 남은 수가 20 이하면 주황색, 0이면 "오늘 한도 소진"으로 표시됩니다. 0일 때 들어온 메일은 발송 없이 사람에게 이관되고, 보낸 기록에 `BLOCKED_QUOTA`로 남습니다.
+
+</details>
+
+<details>
+<summary><b>8. Cloud Run DB 유지 (Litestream → GCS)</b></summary>
+
+컨테이너 시작 스크립트(`scripts/start.sh`)가 `LITESTREAM_BUCKET`이 있으면 다음 순서로 실행합니다.
+
+1. `litestream restore`: 버킷에 복제본이 있으면 `/tmp/sop_demo.db`로 복원
+2. `init_db()`: 테이블 생성(이미 있으면 건너뜀), WAL 모드 설정
+3. `litestream replicate -exec uvicorn ...`: 앱을 실행하면서 변경 사항을 버킷에 계속 복제
+
+`LITESTREAM_BUCKET`이 없으면 예전처럼 uvicorn만 실행하고 DB는 유지되지 않습니다(로컬 개발용).
+
+**한 번만 하는 설정**
+
+```bash
+PROJECT=<프로젝트 ID>
+REGION=us-west1
+BUCKET=<버킷 이름>
+SA=$(gcloud run services describe sopo --region $REGION --format='value(spec.template.spec.serviceAccountName)')
+# 비어 있으면 기본 Compute 서비스 계정: <프로젝트 번호>-compute@developer.gserviceaccount.com
+
+gcloud storage buckets create gs://$BUCKET --location=$REGION --uniform-bucket-level-access
+gcloud storage buckets add-iam-policy-binding gs://$BUCKET \
+  --member=serviceAccount:$SA --role=roles/storage.objectAdmin
+
+gcloud run services update sopo --region $REGION --update-env-vars LITESTREAM_BUCKET=$BUCKET
+```
+
+**배포할 때 주의**
+
+- `--max-instances=1`을 유지하세요. 복제본에 쓰는 인스턴스는 하나여야 합니다.
+- 재배포하는 동안 잠깐 옛 인스턴스와 새 인스턴스가 함께 떠 있을 수 있습니다. 새 인스턴스는 그 시점의 복제본에서 복원하므로, 그 사이 옛 인스턴스에 들어온 쓰기는 사라질 수 있습니다. 베타 테스트 중에는 사용이 뜸한 시간에 배포하세요.
+- 무료 사용량 안에서 GCS 비용은 사실상 0원입니다(작은 파일과 1초 간격 업로드).
+
+**로컬에서 복원 확인**
+
+```bash
+docker build -t sopo-ls .
+mkdir -p /tmp/lsdata && chmod 777 /tmp/lsdata
+docker run --rm -p 8080:8080 -v /tmp/lsdata:/data -e LITESTREAM_REPLICA_URL=file:///data/replica sopo-ls
+# 데이터를 만든 뒤 컨테이너를 멈추고 같은 명령으로 다시 실행하면 그대로 남아 있습니다.
+```
 
 </details>

@@ -68,7 +68,7 @@ Evaluate the **masked email text** in a single parallel Jev API call:
 
 ## 3. SQLite Database Schema (`sop_demo.db`)
 
-Create and seed these tables on startup (and provide a `/api/reset-db` endpoint):
+Create and seed these tables on startup (and provide a `/api/reset-db` endpoint) — the DB runs in WAL mode. On Cloud Run, `scripts/start.sh` restores it from and replicates it to `gcs://$LITESTREAM_BUCKET` with Litestream (max 1 instance), so it survives idle shutdowns and redeploys:
 
 1. `orders`: `order_id TEXT`, `part_number TEXT`, `customer_email TEXT NOT NULL`, `sop_owner_email TEXT NOT NULL`, `purchased_qty INTEGER NOT NULL`, `status TEXT NOT NULL`, `delivered_at TEXT NOT NULL`, `return_label TEXT`, `PRIMARY KEY (order_id, part_number)`
 2. `thread_vaults`: `thread_id TEXT PRIMARY KEY`, `customer_email TEXT NOT NULL`, `vault_json TEXT NOT NULL`, `thread_status TEXT NOT NULL`, `updated_at TEXT NOT NULL`
