@@ -508,6 +508,17 @@ def test_denied_return_appeal_goes_to_account_manager_not_engineer(client, stub)
     assert db.load_thread("th-ap")["original_intent"] == "return"  # never overwritten
 
 
+def test_first_message_escalation_shows_its_own_step_in_the_history_header(client, stub):
+    """An angry first message (no original request) still gets a history header naming this message."""
+    stub["jev"] = jev(intent="human_needed", conf=0.9, score=2.0)
+    send(client, "This is unacceptable, get me a manager now!", thread="th-hdr", msg="hdr-1")
+    alert = inbox("SOP_EMPLOYEE_INBOX")[0]
+    assert alert["body"].startswith("========== Thread history ==========")
+    assert "being handled now" in alert["body"]
+    [event] = db.thread_events("th-hdr")  # the early step was completed, not duplicated
+    assert event["status_after"] == "ESCALATED_TO_HUMAN" and event["route"] == "B_ESCALATE"
+
+
 def test_return_thread_defect_reply_stays_with_return_agent(client, stub):
     stub["scripts"] = [APPROVE_SCRIPT, [("tool", "escalate_to_human",
                                          {"reason": "customer wants troubleshooting for <PART_TOKEN_1>"}),

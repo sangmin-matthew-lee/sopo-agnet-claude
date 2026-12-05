@@ -171,7 +171,7 @@ def history_header(thread_id: str, db_path: str | None = None) -> str:
         return ""
     original = memory["original_intent"]
     events = db.thread_events(thread_id, db_path)
-    if not original and not events:
+    if not original and not events:  # nothing to show yet (e.g. a message not classified by Jev)
         return ""
     lines = ["========== Thread history =========="]
     lines.append(f"Original request: {INTENT_LABELS.get(original, original) if original else 'not classified'}")
@@ -188,8 +188,7 @@ def history_header(thread_id: str, db_path: str | None = None) -> str:
         step = f"{e['at'][:16].replace('T', ' ')}  {what}"
         if route:
             step += f" → {route}"
-        if e["status_after"]:
-            step += f" → {e['status_after']}"
+        step += f" → {e['status_after']}" if e["status_after"] else "  (this message, being handled now)"
         if e["note"]:
             step += f" ({e['note']})"
         lines.append(step)

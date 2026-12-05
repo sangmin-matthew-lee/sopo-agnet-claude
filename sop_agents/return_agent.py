@@ -63,7 +63,6 @@ class SOPSharedContext:
     verify_attempted: bool = False  # ownership/eligibility check has run in this turn
     customer_message: str = ""  # cleaned (unmasked) text of this email: escalations and the engineer's invite
     return_state: str | None = None  # DENIED | LABEL_ISSUED, saved to thread_vaults.return_state
-    return_note: str | None = None  # short PII-free note for the thread history (e.g. why it was denied)
     step_logs: list[dict[str, Any]] = field(default_factory=list)
     # Optional live-event sink (the UI stream). Receives each log entry as it happens.
     emit: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
@@ -156,26 +155,45 @@ def _dispatch(
     return sent
 
 
-def _escalate_ineligible_lines(ctx: SOPSharedContext) -> int | None:
+def outcome_note(ctx: SOPSharedContext) -> str | None:
+    """Short PII-free note for the thread history, from every line checked in this run."""
+    approved = sum(ln["outcome"] == "APPROVED" for ln in ctx.lines)
+    reasons = "; ".join(r for ln in ctx.lines if ln["outcome"] == "INELIGIBLE" for r in ln["reasons"])
+    if not reasons:
+        return None
+    if not approved:
+        return reasons
+    denied = sum(ln["outcome"] == "INELIGIBLE" for ln in ctx.lines)
+    return f"{approved} line(s) approved, {denied} not eligible: {reasons}"
+
+
+def _escalate_ineligible_lines(ctx: SOPSharedContext) -> list[int]:
     """Partial approval: labels went out for the eligible lines; the rest go to the account manager."""
     denied = [ln for ln in ctx.lines if ln["outcome"] == "INELIGIBLE"]
     if not denied or not ctx.labels:
-        return None
-    rows = "\n".join(
-        f"- {ln['order_id']} / {ln['part_number']} × {ln['quantity']}: {'; '.join(ln['reasons'])}" for ln in denied
-    )
+        return []
     approved = ", ".join(f"{ln['order_id']} / {ln['part_number']}" for ln in ctx.lines if ln["outcome"] == "APPROVED")
-    return _send(
-        ctx,
-        SOP_EMPLOYEE_INBOX,
-        ctx.sop_owner_email,
-        f"[ESCALATION] Return lines not eligible: {ctx.customer_email}",
-        (
-            f"{ctx.customer_email} asked to return several lines on thread {ctx.thread_id}.\n"
-            f"Labels were issued for: {approved}.\n\n"
-            f"These lines were NOT approved automatically and need your decision:\n{rows}"
-        ),
-    )
+    by_am: dict[str, list[dict[str, Any]]] = {}
+    for ln in denied:  # each order's own account manager decides on its lines
+        by_am.setdefault(ln["am_email"], []).append(ln)
+    sent = []
+    for am, lines in by_am.items():
+        rows = "\n".join(
+            f"- {ln['order_id']} / {ln['part_number']} × {ln['quantity']}: {'; '.join(ln['reasons'])}"
+            for ln in lines
+        )
+        sent.append(_send(
+            ctx,
+            SOP_EMPLOYEE_INBOX,
+            am,
+            f"[ESCALATION] Return lines not eligible: {ctx.customer_email}",
+            (
+                f"{ctx.customer_email} asked to return several lines on thread {ctx.thread_id}.\n"
+                f"Labels were issued for: {approved}.\n\n"
+                f"These lines were NOT approved automatically and need your decision:\n{rows}"
+            ),
+        ))
+    return sent
 
 
 # -----------privacy guard before OpenAI-----------
@@ -305,7 +323,8 @@ def verify_order_and_create_label_impl(
         ctx.log("line_repaired", part_token=part_token, order_token=order_token, local_only=True)
 
     ctx.sop_owner_email = order["sop_owner_email"]
-    line = {"order_id": order_id, "part_number": part_number, "part_token": part_token, "quantity": quantity}
+    line = {"order_id": order_id, "part_number": part_number, "part_token": part_token, "quantity": quantity,
+            "am_email": order["sop_owner_email"]}
 
     # Pillar 5 — eligibility engine.
     reasons = []
@@ -326,7 +345,6 @@ def verify_order_and_create_label_impl(
             ctx.thread_status = RETURN_DENIED
             if ctx.return_state != RETURN_ISSUED_STATE:  # a label from an earlier message stays issued
                 ctx.return_state = RETURN_DENIED_STATE
-        ctx.return_note = "; ".join(reasons)
         result = (
             f"INELIGIBLE: return for {part_token} on {order_token} denied: "
             + "; ".join(reasons)
@@ -348,7 +366,7 @@ def verify_order_and_create_label_impl(
     else:
         label = rma or f"UPS-RMA-{order_id}"
         how = "was added to the existing return for this order" if rma else "was created"
-        db.set_return_label(order_id, part_number, label, ctx.db_path, quantity)
+    db.set_return_label(order_id, part_number, label, ctx.db_path, quantity)  # a reuse records the new quantity
     label_token = add_to_vault(ctx.vault, "LABEL", label)
     ctx.labels[order_id] = label
     ctx.label_token_by_order[order_id] = label_token
@@ -477,9 +495,7 @@ def send_return_emails_impl(
         )
 
     sent = _dispatch(ctx, customer_subject, customer_body, sop_summary)
-    partial = _escalate_ineligible_lines(ctx)
-    if partial is not None:
-        sent.append(partial)
+    sent += _escalate_ineligible_lines(ctx)
 
     if request_missing_info:
         ctx.thread_status = AWAITING_CUSTOMER_INFO

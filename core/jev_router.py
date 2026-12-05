@@ -358,7 +358,8 @@ def route(
             kind=RETURN_APPEAL,
         )
     note = []
-    if original_intent == "return" and result.intent == "tech_support":
+    # A meeting already on the thread (e.g. booked before this rule existed) keeps its tech replies.
+    if original_intent == "return" and result.intent == "tech_support" and not awaiting_tech_schedule:
         result = replace(result, intent="return")
         note = ["thread started as a return: tech_support reply kept on the return path"]
     if awaiting_customer_info and calm and result.intent in ("return", "non_sop"):

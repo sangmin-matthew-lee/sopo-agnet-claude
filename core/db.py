@@ -649,13 +649,20 @@ def add_thread_event(
     note: str | None = None,
     db_path: str | None = None,
 ) -> None:
+    """One row per message: a second call for the same message (its final status) updates the first."""
     with get_conn(db_path) as conn:
-        conn.execute(
-            """INSERT INTO thread_events
-               (thread_id, message_id, at, intent, intent_conf, route, status_before, status_after, note)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            (thread_id, message_id, now_iso(), intent, intent_conf, route, status_before, status_after, note),
-        )
+        updated = message_id is not None and conn.execute(
+            """UPDATE thread_events SET intent = ?, intent_conf = ?, route = ?, status_before = ?,
+               status_after = ?, note = ? WHERE thread_id = ? AND message_id = ?""",
+            (intent, intent_conf, route, status_before, status_after, note, thread_id, message_id),
+        ).rowcount
+        if not updated:
+            conn.execute(
+                """INSERT INTO thread_events
+                   (thread_id, message_id, at, intent, intent_conf, route, status_before, status_after, note)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (thread_id, message_id, now_iso(), intent, intent_conf, route, status_before, status_after, note),
+            )
 
 
 def thread_memory(thread_id: str, db_path: str | None = None) -> dict[str, Any] | None:

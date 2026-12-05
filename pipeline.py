@@ -31,6 +31,7 @@ from sop_agents.return_agent import (
     ESCALATED_TO_HUMAN,
     SOP_EMPLOYEE_INBOX,
     SOPSharedContext,
+    outcome_note,
     run_return_agent,
 )
 from sop_agents.tech_agent import (
@@ -268,6 +269,10 @@ async def _process(
         return_state=return_state,
     )
     trace.add("phase2", f"Route → {decision.path}", decision=decision.to_dict())
+    # This message's step, recorded now so staff mail sent while handling it shows it; finished at the end.
+    db.add_thread_event(thread_id, message_id, intent=jev.intent if jev.source == "jev" else None,
+                        intent_conf=jev.intent_confidence if jev.source == "jev" else None,
+                        route=decision.path, status_before=prior_status, status_after=None)
 
     if decision.path == "A_BLOCK":
         db.set_thread_status(thread_id, "BLOCKED_SPAM")
@@ -369,7 +374,7 @@ async def _process(
     if ctx.return_state:
         db.set_return_state(thread_id, ctx.return_state)
     trace.add("phase4", "Thread vault saved", vault=ctx.vault, thread_status=status)
-    return _done(status, thread_id, trace, decision, jev, note=ctx.return_note)
+    return _done(status, thread_id, trace, decision, jev, note=outcome_note(ctx))
 
 
 def _done(

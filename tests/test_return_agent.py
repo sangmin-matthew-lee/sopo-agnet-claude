@@ -374,6 +374,26 @@ def test_partial_eligibility_labels_good_lines_and_escalates_the_rest(db_path):
     assert len(esc) == 1 and esc[0]["recipient_email"] == db.AM_JOHN
     assert "JK-7890" in esc[0]["body"] and "30-day return window" in esc[0]["body"]
     assert db.find_order("ORD-5555", "JK-7890", db_path)["return_label"] is None
+    from sop_agents.return_agent import outcome_note
+    assert outcome_note(ctx).startswith("1 line(s) approved, 1 not eligible: delivered")
+
+
+def test_ineligible_lines_go_to_their_own_orders_account_manager(db_path):
+    _add_line(db_path, "ORD-4444", "XY-2222", days=45)
+    with db.get_conn(db_path) as conn:
+        conn.execute("UPDATE orders SET sop_owner_email = 'other.am@axmattsupply.com' WHERE order_id = 'ORD-4444'")
+    ctx = ctx_for(db_path, vault={**VAULT, "<ORDER_TOKEN_2>": "ORD-4444", "<PART_TOKEN_2>": "XY-2222"})
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_2>", "<PART_TOKEN_2>", 1)  # ineligible, other AM
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)  # approved, verified last
+    send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False)
+    [esc] = [e for e in inbox(db_path, "SOP_EMPLOYEE_INBOX") if "[ESCALATION]" in e["subject"]]
+    assert esc["recipient_email"] == "other.am@axmattsupply.com" and "XY-2222" in esc["body"]
+
+
+def test_reused_label_records_the_new_quantity(db_path):
+    verify_order_and_create_label_impl(ctx_for(db_path, thread_id="t1"), "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    out = verify_order_and_create_label_impl(ctx_for(db_path, thread_id="t2"), "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 2)
+    assert "reused" in out and db.rma_lines("UPS-RMA-ORD-9988", db_path) == [("AB-1234", 2)]
 
 
 def test_all_lines_ineligible_is_a_plain_denial_without_extra_escalation(db_path):
