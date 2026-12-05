@@ -24,12 +24,17 @@ def filename(order_id: str) -> str:
     return f"SAMPLE-return-label-{order_id}.pdf"
 
 
-def sample_return_label_pdf(label: str, order_id: str, part_number: str, quantity: int,
+MAX_LINES_ON_LABEL = 6
+
+
+def sample_return_label_pdf(label: str, order_id: str, lines: list[tuple[str, int]],
                             customer_email: str, issued_at: str) -> bytes:
+    """One label per RMA (= per order). `lines` are the (part_number, quantity) returned under it."""
     buf = BytesIO()
     c = Canvas(buf, pagesize=(WIDTH, HEIGHT), invariant=True)
     c.setTitle(f"SAMPLE return label {label} (not valid for shipping)")
     c.setAuthor("SOPO demo")
+    c.setSubject(f"Order {order_id}: " + ", ".join(f"{part} x{qty}" for part, qty in lines))
     m = 0.15 * inch
     right = WIDTH - m
 
@@ -75,8 +80,11 @@ def sample_return_label_pdf(label: str, order_id: str, part_number: str, quantit
     y -= 48 + 0.7 * inch
     c.line(m, y, right, y)
 
-    block("REFERENCE", (f"Order: {order_id}", f"Part: {part_number}", f"Qty: {quantity}",
-                        f"Issued: {issued_at}"), y - 12)
+    shown = [f"Part: {part}  ×{qty}" for part, qty in lines[:MAX_LINES_ON_LABEL]]
+    if len(lines) > MAX_LINES_ON_LABEL:
+        shown.append(f"… and {len(lines) - MAX_LINES_ON_LABEL} more line(s)")
+    block("REFERENCE", (f"Order: {order_id}", *shown, f"Issued: {issued_at}"), y - 12,
+          size=9 if len(shown) <= 3 else 7.5)
 
     # Bottom banner
     c.setFillColor(black)

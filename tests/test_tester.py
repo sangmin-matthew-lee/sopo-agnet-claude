@@ -398,3 +398,14 @@ def test_state_shows_original_request_and_timeline(client):
     t = client.get(f"/t/{token}/state").json()["threads"][0]
     assert t["original_intent"] == "return" and t["return_state"] == "DENIED"
     assert [e["status_after"] for e in t["events"]] == ["RETURN_DENIED"]
+
+
+def test_multi_part_order_has_three_lines_and_counts_as_one_order(client):
+    token = token_of(register(client, "a@gmail.com"))
+    out = client.post(f"/t/{token}/orders", json={"delivered": "multi"}).json()
+    assert len(out["lines"]) == 3 and [ln["returnable"] for ln in out["lines"]] == [True, True, False]
+    rows = [o for o in client.get(f"/t/{token}/state").json()["orders"] if o["order_id"] == out["order_id"]]
+    assert len({r["part_number"] for r in rows}) == 3
+    with db.get_conn() as conn:
+        n = conn.execute("SELECT COUNT(DISTINCT order_id) FROM orders WHERE customer_email = 'a@gmail.com'").fetchone()[0]
+    assert n == 1

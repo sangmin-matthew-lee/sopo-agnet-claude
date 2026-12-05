@@ -93,7 +93,8 @@ async def register(reg: Registration, request: Request) -> dict[str, Any]:
 
 
 class NewOrder(BaseModel):
-    delivered: Literal["10d", "45d"] = "10d"  # 10 days ago: returnable; 45 days ago: past the 30-day window
+    # 10d: returnable; 45d: past the 30-day window; multi: one order with 3 parts (2 returnable, 1 past window)
+    delivered: Literal["10d", "45d", "multi"] = "10d"
 
 
 def _new_ids(conn: Any) -> tuple[str, str]:
@@ -115,25 +116,45 @@ def _new_ids(conn: Any) -> tuple[str, str]:
     raise HTTPException(500, "Could not allocate an order id.")
 
 
+def _ago(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+
+
 @router.post("/t/{token}/orders")
 async def create_order(order: NewOrder, tester: dict[str, Any] = Depends(current_tester)) -> dict[str, Any]:
-    days = 10 if order.delivered == "10d" else 45
-    delivered_at = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    # (days since delivery) per line. A multi-part order is one order shipped in parts.
+    line_days = [10, 10, 45] if order.delivered == "multi" else [10 if order.delivered == "10d" else 45]
     with db.get_conn() as conn:
-        if conn.execute("SELECT COUNT(*) FROM orders WHERE tester_id = ?", (tester["id"],)).fetchone()[0] \
-                >= MAX_ORDERS_PER_TESTER:
+        if conn.execute("SELECT COUNT(DISTINCT order_id) FROM orders WHERE tester_id = ?",
+                        (tester["id"],)).fetchone()[0] >= MAX_ORDERS_PER_TESTER:
             raise HTTPException(409, f"You already have {MAX_ORDERS_PER_TESTER} test orders.")
         order_id, part = _new_ids(conn)
-        conn.execute(
-            "INSERT INTO orders (order_id, part_number, customer_email, sop_owner_email, purchased_qty, status, "
-            "delivered_at, return_label, tester_id) VALUES (?,?,?,?,?,?,?,?,?)",
-            (order_id, part, tester["email"], db.AM_JOHN, 2, "DELIVERED", delivered_at, None, tester["id"]),
-        )
-        # Tech support: engineers who know this part (same priority pattern as the seed's AB-1234).
-        conn.executemany("INSERT OR IGNORE INTO engineer_parts VALUES (?,?,?)",
-                         [(db.ENG_ALEX, part, 1), (db.ENG_PRIYA, part, 2)])
-    return {"order_id": order_id, "part_number": part, "delivered_at": delivered_at,
-            "returnable": days <= 30, "purchased_qty": 2}
+        lines = []
+        for i, days in enumerate(line_days):
+            if i:
+                part = _new_part(conn, {ln["part_number"] for ln in lines})
+            lines.append({"part_number": part, "delivered_at": _ago(days), "returnable": days <= 30,
+                          "purchased_qty": 2})
+            conn.execute(
+                "INSERT INTO orders (order_id, part_number, customer_email, sop_owner_email, purchased_qty, status, "
+                "delivered_at, return_label, tester_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                (order_id, part, tester["email"], db.AM_JOHN, 2, "DELIVERED", lines[-1]["delivered_at"], None,
+                 tester["id"]),
+            )
+            # Tech support: engineers who know this part (same priority pattern as the seed's AB-1234).
+            conn.executemany("INSERT OR IGNORE INTO engineer_parts VALUES (?,?,?)",
+                             [(db.ENG_ALEX, part, 1), (db.ENG_PRIYA, part, 2)])
+    first = lines[0]
+    return {"order_id": order_id, **first, "lines": lines}
+
+
+def _new_part(conn: Any, exclude: set[str]) -> str:
+    """Another unused part number for a multi-part order."""
+    for _ in range(100):
+        _, part = _new_ids(conn)
+        if part not in exclude:
+            return part
+    raise HTTPException(500, "Could not allocate a part number.")
 
 
 # --------------------------------------------------- staff replies and hand-back

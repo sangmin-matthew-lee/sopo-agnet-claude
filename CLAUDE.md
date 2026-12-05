@@ -53,6 +53,7 @@ Evaluate the **masked email text** in a single parallel Jev API call:
    - **3-Way Anti-Spoofing Check (Pillar 4):** Query `orders` matching `order_id`, `part_number`, AND `customer_email`. If sender email does not match order owner, reject and escalate to SOP Employee Inbox.
    - **Eligibility Engine (Pillar 5):** Verify `status` is `DELIVERED` (or `RETURN_INITIATED`), delivery was within 30 days, and requested quantity <= `purchased_qty`.
    - **DB Idempotency (Pillar 6B):** If `status == "RETURN_INITIATED"` and `return_label` already exists, reuse the existing label instead of creating a new one. Otherwise, generate `UPS-RMA-{real_order_id}`, update `orders`, store `<LABEL_TOKEN_1>` in `vault`, and return ONLY the masked confirmation string to the LLM.
+   - **Bulk returns (one RMA per order):** the agent calls the tool once per part. Every line of an order shares `UPS-RMA-{order_id}` (a later line joins the existing RMA); `orders.return_qty` records units per line. A part paired with the wrong order is matched to the sender's other order in the vault. `send_return_emails` is blocked until every PART token in the email was checked; it attaches one sample PDF per RMA (listing its lines) and appends every missing label token. Partial approval: labels for eligible lines, one `[ESCALATION] Return lines not eligible` to the AM for the rest; a spoofed line still locks the whole thread. All lines ineligible = a normal denial.
 2. **`send_return_emails` Tool:**
    - Receive drafted customer reply and SOP summary containing `<TOKENS>`.
    - Replace all `<TOKENS>` with real values from `ctx.context.vault`.
@@ -84,7 +85,7 @@ Create and seed these tables on startup (and provide a `/api/reset-db` endpoint)
 
 ## 4. 3-Column All-in-One Web Sandbox UI (`index.html` served by FastAPI)
 
-- **Top Bar:** Passcode input (auto-filled if `?code=` query param is present), DB Reset button, and **5 One-Click Scenario Preset Buttons**:
+- **Top Bar:** Passcode input (auto-filled if `?code=` query param is present), DB Reset button, and **One-Click Scenario Preset Buttons** (Returns tab also has 6 · Bulk Return and 7 · Denied Return → Appeal):
   1. _Happy Path (Messy Regex)_: `john@acmecorp.com` returning `ab - 1234` from `ord/9988`.
   2. _Missing Order ID (Multi-Turn)_: `john@acmecorp.com` asking to return `AB-1234` without an Order ID, allowing a follow-up reply in the same `thread_id`.
   3. _Spoofed Sender Attack_: `hacker@gmail.com` trying to return `ORD-9988` / `AB-1234`.

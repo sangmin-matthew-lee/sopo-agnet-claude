@@ -190,6 +190,7 @@ _ADDED_COLUMNS = (
     ("mail_messages", "sender_name", "TEXT"),  # incoming: From display name, for the greeting (never sent to AI)
     ("thread_vaults", "paused_from", "TEXT"),  # HUMAN_HANDLING: the status to restore on hand-back
     ("thread_vaults", "human_roles", "TEXT"),  # HUMAN_HANDLING: staff who replied, e.g. "AM,ENGINEER"
+    ("orders", "return_qty", "INTEGER"),  # units being returned on this line (set with return_label)
     ("thread_vaults", "original_intent", "TEXT"),  # first confident Jev intent; never overwritten
     ("thread_vaults", "return_state", "TEXT"),  # DENIED | LABEL_ISSUED | APPEAL_ESCALATED; survives later statuses
 )
@@ -258,6 +259,27 @@ def seed_orders() -> list[OrderRow]:
             _days_ago(45),
             None,
         ),
+        # One order, two lines (a split shipment): GH-3456 is returnable, JK-7890 is past the window.
+        (
+            "ORD-5555",
+            "GH-3456",
+            "john@acmecorp.com",
+            AM_JOHN,
+            3,
+            "DELIVERED",
+            _days_ago(8),
+            None,
+        ),
+        (
+            "ORD-5555",
+            "JK-7890",
+            "john@acmecorp.com",
+            AM_JOHN,
+            1,
+            "DELIVERED",
+            _days_ago(45),
+            None,
+        ),
         (
             "ORD-7777",
             "EF-9012",
@@ -288,6 +310,8 @@ def seed_engineer_parts() -> list[EngineerPartRow]:
         (ENG_PRIYA, "AB-1234", 2),
         (ENG_PRIYA, "CD-5678", 1),
         (ENG_MARCO, "EF-9012", 1),
+        (ENG_PRIYA, "GH-3456", 1),
+        (ENG_MARCO, "JK-7890", 1),
     ]
 
 
@@ -694,14 +718,34 @@ def find_order_for_customer(
 
 
 def set_return_label(
-    order_id: str, part_number: str, label: str, db_path: str | None = None
+    order_id: str, part_number: str, label: str, db_path: str | None = None, quantity: int = 1
 ) -> None:
     with get_conn(db_path) as conn:
         conn.execute(
-            """UPDATE orders SET status = 'RETURN_INITIATED', return_label = ?
+            """UPDATE orders SET status = 'RETURN_INITIATED', return_label = ?, return_qty = ?
                WHERE order_id = ? AND part_number = ?""",
-            (label, order_id, part_number),
+            (label, quantity, order_id, part_number),
         )
+
+
+def order_rma(order_id: str, db_path: str | None = None) -> str | None:
+    """The return (RMA) number already issued for any line of this order: one RMA per order."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT return_label FROM orders WHERE order_id = ? AND return_label IS NOT NULL LIMIT 1", (order_id,)
+        ).fetchone()
+    return row["return_label"] if row else None
+
+
+def rma_lines(label: str, db_path: str | None = None) -> list[tuple[str, int]]:
+    """(part_number, quantity) of every line returned under this RMA, for the label PDF."""
+    with get_conn(db_path) as conn:
+        return [
+            (r["part_number"], r["return_qty"] or 1)
+            for r in conn.execute(
+                "SELECT part_number, return_qty FROM orders WHERE return_label = ? ORDER BY part_number", (label,)
+            )
+        ]
 
 
 def list_orders(db_path: str | None = None, include_live: bool = False) -> list[dict[str, Any]]:
