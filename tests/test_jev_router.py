@@ -235,6 +235,18 @@ def test_denied_return_jev_down_fails_closed_without_appeal_kind():
     assert d.path == "B_ESCALATE" and d.kind is None
 
 
+def test_return_thread_with_a_booked_meeting_keeps_its_tech_replies():
+    d = route(result(intent="tech_support", conf=0.9), original_intent="return", awaiting_tech_schedule=True)
+    assert d.path == "C_TECH_AGENT"
+
+
+def test_answer_to_our_question_on_a_denied_thread_is_not_an_appeal():
+    """Bulk: one line denied, another missing its order ID. The customer's answer goes back to the agent."""
+    d = route(result(intent="return", conf=0.9), return_state="DENIED", awaiting_customer_info=True)
+    assert d.path == "C_RETURN_AGENT" and d.kind is None
+    assert route(result(intent="return", conf=0.9), return_state="DENIED").kind == "return_appeal"
+
+
 def test_return_thread_never_switches_to_tech_agent():
     d = route(result(intent="tech_support", conf=0.9), original_intent="return", return_state="LABEL_ISSUED")
     assert d.path == "C_RETURN_AGENT" and any("started as a return" in r for r in d.reasons)
@@ -264,3 +276,18 @@ def test_intent_criteria_cover_human_request_and_shipping_damage():
     from core.jev_router import QUESTIONS
     c = QUESTIONS["intent"]["criteria"]
     assert "someone who can help" in c["human_needed"] and "damaged" in c["return"]
+
+
+def test_defect_category_parsed_and_confidence_gated():
+    from core.jev_router import QUESTIONS, confident_defect
+    assert set(QUESTIONS["defect_category"]["criteria"]) == {
+        "electrical", "mechanical", "dimensional", "material", "software", "other"}
+    payload = jev_payload(intent="tech_support")
+    payload["answers"]["defect_category"] = {"type": "choice", "choice": "mechanical", "confidence": 0.8}
+    r = parse_response(payload)
+    assert (r.defect_category, r.defect_confidence) == ("mechanical", 0.8) and confident_defect(r) == "mechanical"
+    payload["answers"]["defect_category"] = {"type": "choice", "choice": "mechanical", "confidence": 0.4}
+    assert confident_defect(parse_response(payload)) is None
+    payload["answers"]["defect_category"] = {"type": "choice", "choice": "other", "confidence": 0.9}
+    assert confident_defect(parse_response(payload)) is None
+    assert parse_response(jev_payload()).defect_category is None  # older responses without the question

@@ -13,7 +13,6 @@ import hmac
 import json
 import random
 import secrets
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -116,10 +115,6 @@ def _new_ids(conn: Any) -> tuple[str, str]:
     raise HTTPException(500, "Could not allocate an order id.")
 
 
-def _ago(days: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
-
-
 @router.post("/t/{token}/orders")
 async def create_order(order: NewOrder, tester: dict[str, Any] = Depends(current_tester)) -> dict[str, Any]:
     # (days since delivery) per line. A multi-part order is one order shipped in parts.
@@ -131,9 +126,9 @@ async def create_order(order: NewOrder, tester: dict[str, Any] = Depends(current
         order_id, part = _new_ids(conn)
         lines = []
         for i, days in enumerate(line_days):
-            if i:
-                part = _new_part(conn, {ln["part_number"] for ln in lines})
-            lines.append({"part_number": part, "delivered_at": _ago(days), "returnable": days <= 30,
+            if i:  # rows are inserted as we go, so _new_ids never repeats a part of this order
+                _, part = _new_ids(conn)
+            lines.append({"part_number": part, "delivered_at": db.days_ago(days), "returnable": days <= 30,
                           "purchased_qty": 2})
             conn.execute(
                 "INSERT INTO orders (order_id, part_number, customer_email, sop_owner_email, purchased_qty, status, "
@@ -146,15 +141,6 @@ async def create_order(order: NewOrder, tester: dict[str, Any] = Depends(current
                              [(db.ENG_ALEX, part, 1), (db.ENG_PRIYA, part, 2)])
     first = lines[0]
     return {"order_id": order_id, **first, "lines": lines}
-
-
-def _new_part(conn: Any, exclude: set[str]) -> str:
-    """Another unused part number for a multi-part order."""
-    for _ in range(100):
-        _, part = _new_ids(conn)
-        if part not in exclude:
-            return part
-    raise HTTPException(500, "Could not allocate a part number.")
 
 
 # --------------------------------------------------- staff replies and hand-back
@@ -273,6 +259,11 @@ def tester_state(tester: dict[str, Any]) -> dict[str, Any]:
                              f"WHERE thread_id IN ({marks}) ORDER BY id DESC LIMIT 30", ids)
         meetings = _rows(conn, "SELECT thread_id, part_number, meeting_start, status FROM tech_schedules "
                                f"WHERE thread_id IN ({marks})", ids)
+        events = _rows(conn, "SELECT thread_id, at, intent, intent_conf, route, status_before, status_after, note "
+                             f"FROM thread_events WHERE thread_id IN ({marks}) ORDER BY id", ids)
+    by_thread: dict[str, list[dict[str, Any]]] = {}
+    for e in events:  # intents, routes, statuses only (no PII)
+        by_thread.setdefault(e.pop("thread_id"), []).append(e)
     for t in traces:
         t["trace"] = json.loads(t.pop("trace_json"))
     files = db.list_attachments(m["id"] for m in sent)
@@ -280,7 +271,7 @@ def tester_state(tester: dict[str, Any]) -> dict[str, Any]:
         m["attachments"] = files.get(m["id"], [])
     for t in threads:  # who would answer from the AM / engineer tab
         t["staff"] = {role: db.staff_name(email) for role, email in db.thread_staff(t["thread_id"]).items()}
-        t["events"] = db.thread_events(t["thread_id"])  # intents, routes, statuses only (no PII)
+        t["events"] = by_thread.get(t["thread_id"], [])
     return {
         "tester": {"email": tester["email"], "since": tester["created_at"]},
         "support_address": cfg.support_address,

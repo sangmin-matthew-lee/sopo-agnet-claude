@@ -101,7 +101,7 @@ def test_send_emails_unmasks_tokens(db_path):
     assert out.startswith("SENT: 2")
     cust = inbox(db_path, "CUSTOMER_INBOX")[0]
     assert cust["subject"] == "Return for ORD-9988"
-    assert cust["body"] == "Use label UPS-RMA-ORD-9988 for AB-1234."
+    assert cust["body"] == "Hi,\n\nUse label UPS-RMA-ORD-9988 for AB-1234.\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team"
     assert cust["recipient_email"] == "john@acmecorp.com"
     sop = inbox(db_path, "SOP_EMPLOYEE_INBOX")[0]
     assert sop["body"] == "Label UPS-RMA-ORD-9988 issued." and sop["recipient_email"] == db.AM_JOHN
@@ -113,7 +113,7 @@ def test_send_missing_info_sets_awaiting(db_path):
     out = send_return_emails_impl(ctx, "Need your order number", "Which order was <PART_TOKEN_1> on?", "", True)
     assert out.startswith("SENT: 1")
     assert ctx.thread_status == "AWAITING_CUSTOMER_INFO"
-    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Which order was AB-1234 on?"
+    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nWhich order was AB-1234 on?\n\nSales Operations Team"
 
 
 # ------------------------------------------------------- SDK wiring
@@ -146,7 +146,7 @@ async def test_end_to_end_runner_with_session_never_leaks_pii(db_path):
     out = await run_return_agent(ctx, "return <PART_TOKEN_1> from <ORDER_TOKEN_1>", model=model)
     assert out["final_output"] == "Issued label and emailed customer."
     assert ctx.thread_status == "RETURN_LABEL_ISSUED"
-    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Attach label UPS-RMA-ORD-9988 to AB-1234."
+    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nAttach label UPS-RMA-ORD-9988 to AB-1234.\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team"
     # Nothing the model saw contained raw order/part/label values.
     for seen in model.seen_inputs:
         assert not contains_raw_pii(seen), seen
@@ -179,7 +179,7 @@ def test_label_appended_when_llm_omits_it(db_path):
     verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
     send_return_emails_impl(ctx, "Your return", "Your label is ready for <PART_TOKEN_1>.", "", False)
     body = inbox(db_path, "CUSTOMER_INBOX")[0]["body"]
-    assert body.endswith("Your return label number: UPS-RMA-ORD-9988")
+    assert body.endswith("Your return label number: UPS-RMA-ORD-9988\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team")
     assert any(s["step"] == "label_appended" for s in ctx.step_logs)
 
 
@@ -187,7 +187,7 @@ def test_label_not_duplicated_when_present(db_path):
     ctx = ctx_for(db_path)
     verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
     send_return_emails_impl(ctx, "Your return", "Label: <LABEL_TOKEN_1>.", "", False)
-    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Label: UPS-RMA-ORD-9988."
+    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nLabel: UPS-RMA-ORD-9988.\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team"
 
 
 def test_instructions_describe_the_sample_attachment():
@@ -311,7 +311,7 @@ def _add_line(db_path, order_id, part, days=5, qty=2, email="john@acmecorp.com")
         conn.execute(
             "INSERT INTO orders (order_id, part_number, customer_email, sop_owner_email, purchased_qty, status, "
             "delivered_at, return_label) VALUES (?,?,?,?,?, 'DELIVERED', ?, NULL)",
-            (order_id, part, email, db.AM_JOHN, qty, db._days_ago(days)),
+            (order_id, part, email, db.AM_JOHN, qty, db.days_ago(days)),
         )
 
 
@@ -344,7 +344,7 @@ def test_parts_from_two_orders_get_two_rmas_and_two_pdfs(db_path):
     [cust] = inbox(db_path, "CUSTOMER_INBOX")
     assert [a["filename"] for a in cust["attachments"]] == [
         "SAMPLE-return-label-ORD-9988.pdf", "SAMPLE-return-label-ORD-4444.pdf"]
-    assert cust["body"].endswith("Your return label numbers: UPS-RMA-ORD-9988, UPS-RMA-ORD-4444")
+    assert cust["body"].endswith("Your return label numbers: UPS-RMA-ORD-9988, UPS-RMA-ORD-4444\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team")
 
 
 def test_part_paired_with_wrong_order_is_matched_to_its_own_order(db_path):
@@ -374,6 +374,28 @@ def test_partial_eligibility_labels_good_lines_and_escalates_the_rest(db_path):
     assert len(esc) == 1 and esc[0]["recipient_email"] == db.AM_JOHN
     assert "JK-7890" in esc[0]["body"] and "30-day return window" in esc[0]["body"]
     assert db.find_order("ORD-5555", "JK-7890", db_path)["return_label"] is None
+    out = verify_order_and_create_label_impl(ctx_for(db_path, vault=vault), "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    assert "approved 1 part(s): <PART_TOKEN_1> (label <LABEL_TOKEN_1>)" in out
+    from sop_agents.return_agent import outcome_note
+    assert outcome_note(ctx).startswith("1 line(s) approved, 1 not eligible: delivered")
+
+
+def test_ineligible_lines_go_to_their_own_orders_account_manager(db_path):
+    _add_line(db_path, "ORD-4444", "XY-2222", days=45)
+    with db.get_conn(db_path) as conn:
+        conn.execute("UPDATE orders SET sop_owner_email = 'other.am@axmattsupply.com' WHERE order_id = 'ORD-4444'")
+    ctx = ctx_for(db_path, vault={**VAULT, "<ORDER_TOKEN_2>": "ORD-4444", "<PART_TOKEN_2>": "XY-2222"})
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_2>", "<PART_TOKEN_2>", 1)  # ineligible, other AM
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)  # approved, verified last
+    send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False)
+    [esc] = [e for e in inbox(db_path, "SOP_EMPLOYEE_INBOX") if "[ESCALATION]" in e["subject"]]
+    assert esc["recipient_email"] == "other.am@axmattsupply.com" and "XY-2222" in esc["body"]
+
+
+def test_reused_label_records_the_new_quantity(db_path):
+    verify_order_and_create_label_impl(ctx_for(db_path, thread_id="t1"), "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    out = verify_order_and_create_label_impl(ctx_for(db_path, thread_id="t2"), "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 2)
+    assert "reused" in out and db.rma_lines("UPS-RMA-ORD-9988", db_path) == [("AB-1234", 2)]
 
 
 def test_all_lines_ineligible_is_a_plain_denial_without_extra_escalation(db_path):
@@ -414,6 +436,36 @@ def test_reply_blocked_until_every_requested_part_is_checked(db_path):
     assert inbox(db_path, "CUSTOMER_INBOX") == []
 
 
+def test_part_the_customer_is_keeping_gets_no_label(db_path):
+    """'Return AB-1234; the XY-2222 is fine.' One reminder, then the reply goes out without a second label."""
+    _add_line(db_path, "ORD-9988", "XY-2222")
+    ctx = ctx_for(db_path, vault={**VAULT, "<PART_TOKEN_2>": "XY-2222"})
+    ctx.requested_parts = {"<PART_TOKEN_1>", "<PART_TOKEN_2>"}
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    assert send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False).startswith("BLOCKED")
+    assert send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False).startswith("SENT")
+    assert db.find_order("ORD-9988", "XY-2222", db_path)["return_label"] is None
+    assert db.rma_lines("UPS-RMA-ORD-9988", db_path) == [("AB-1234", 1)]
+
+
+def test_no_label_or_reply_after_a_hand_off_to_a_person(db_path):
+    from sop_agents.return_agent import escalate_to_human_impl
+    ctx = ctx_for(db_path)
+    assert escalate_to_human_impl(ctx, "customer wants a manager").startswith("ESCALATED")
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1).startswith("SKIPPED")
+    assert send_return_emails_impl(ctx, "Your return", "Label.", "", False).startswith("SKIPPED")
+    assert db.find_order("ORD-9988", "AB-1234", db_path)["return_label"] is None
+    assert ctx.thread_status == "ESCALATED_TO_HUMAN"
+    assert [e["subject"] for e in inbox(db_path, "CUSTOMER_INBOX")] == ["We've received your message"]
+
+
+def test_later_ineligible_line_keeps_an_issued_label(db_path):
+    ctx = ctx_for(db_path, vault={**VAULT, "<ORDER_TOKEN_2>": "ORD-1111", "<PART_TOKEN_2>": "CD-5678"})
+    ctx.return_state = "LABEL_ISSUED"  # an earlier message got a label
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_2>", "<PART_TOKEN_2>", 1).startswith("INELIGIBLE")
+    assert ctx.return_state == "LABEL_ISSUED"
+
+
 async def test_bulk_return_end_to_end_with_scripted_model(db_path):
     vault = {"<ORDER_TOKEN_1>": "ORD-5555", "<PART_TOKEN_1>": "GH-3456", "<PART_TOKEN_2>": "JK-7890"}
     ctx = ctx_for(db_path, vault=vault)
@@ -431,3 +483,13 @@ async def test_bulk_return_end_to_end_with_scripted_model(db_path):
                            model=model, session_db_path=db_path)
     assert ctx.thread_status == "RETURN_LABEL_ISSUED"
     assert db.rma_lines("UPS-RMA-ORD-5555", db_path) == [("GH-3456", 2)]
+
+
+def test_sample_notice_added_after_the_label_paragraph_when_missing(db_path):
+    ctx = ctx_for(db_path)
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    send_return_emails_impl(ctx, "Your return", "Hi,\n\nYour label is <LABEL_TOKEN_1>.\n\nBest regards,\nSales Operations Team",
+                            "", False)
+    [cust] = inbox(db_path, "CUSTOMER_INBOX")
+    assert cust["body"] == ("Hi,\n\nYour label is UPS-RMA-ORD-9988.\n\nA SAMPLE label PDF is attached for this demo. "
+                            "It is not valid for shipping.\n\nBest regards,\nSales Operations Team")

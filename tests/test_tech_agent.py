@@ -466,3 +466,71 @@ async def test_end_to_end_runner_books_without_leaking(db_path):
         assert "axmattsupply.com" not in seen and "Alex" not in seen and "Sarah" not in seen
     assert ctx.vault["<LINK_TOKEN_1>"] in inbox(db_path, "CUSTOMER_INBOX")[0]["body"]
     assert len(inbox(db_path, ENGINEER_INBOX)) == 1
+
+
+# --------------------------------------------------------- defect category routing
+
+def test_engineer_ranking_by_category_never_leaves_the_part(db_path):
+    assert db.engineers_for_part("AB-1234", db_path) == [db.ENG_ALEX, db.ENG_PRIYA]
+    assert db.engineers_for_part("AB-1234", db_path, "electrical") == [db.ENG_ALEX, db.ENG_PRIYA]
+    assert db.engineers_for_part("AB-1234", db_path, "mechanical") == [db.ENG_PRIYA, db.ENG_ALEX]
+    # Nobody on CD-5678 has the skill: fall back to the part's engineer, never Alex (doesn't know the part).
+    assert db.engineers_for_part("CD-5678", db_path, "electrical") == [db.ENG_PRIYA]
+
+
+def _shared_free_slot(db_path):
+    now = sch.now_local()
+    busy = [db.busy_intervals(e, db_path) for e in (db.ENG_ALEX, db.ENG_PRIYA, db.AM_JOHN)]
+    return sch.iso_local(sch.common_free_slots(busy, now, limit=1)[0])
+
+
+def test_category_picks_the_skilled_engineer_and_shows_in_invites(db_path):
+    start = _shared_free_slot(db_path)
+    ctx = ctx_for(db_path)
+    ctx.defect_category = "mechanical"
+    assert check_meeting_availability_impl(ctx, "<PART_TOKEN_1>", [start]).startswith("AVAILABLE")
+    assert book_tech_meeting_impl(ctx, "<PART_TOKEN_1>", start).startswith("BOOKED")
+    [invite] = inbox(db_path, ENGINEER_INBOX)
+    assert invite["recipient_email"] == db.ENG_PRIYA  # priority 2 on AB-1234, but the mechanical expert
+    assert "Defect category: Mechanical / wear" in invite["body"]
+    am = [e for e in inbox(db_path, "SOP_EMPLOYEE_INBOX") if e["recipient_email"] == db.AM_JOHN][-1]
+    assert "Defect category: Mechanical / wear" in am["body"]
+
+
+def test_unknown_category_question_is_appended_when_asking_the_customer(db_path):
+    ctx = ctx_for(db_path)
+    check_meeting_availability_impl(ctx, "<PART_TOKEN_1>", [])
+    send_tech_support_emails_impl(ctx, "Times", "Hi,\n\nWhich of these times works?", "", True)
+    body = inbox(db_path, "CUSTOMER_INBOX")[0]["body"]
+    assert "which of these best describes the problem" in body and "- Software / configuration" in body
+
+
+def test_known_category_is_not_asked_again(db_path):
+    ctx = ctx_for(db_path)
+    ctx.defect_category = "electrical"
+    check_meeting_availability_impl(ctx, "<PART_TOKEN_1>", [])
+    send_tech_support_emails_impl(ctx, "Times", "Hi,\n\nWhich of these times works?", "", True)
+    assert "best describes" not in inbox(db_path, "CUSTOMER_INBOX")[0]["body"]
+
+
+def test_agent_input_states_the_category_or_asks_for_it():
+    now = sch.now_local()
+    assert "Defect category: Electrical." in build_tech_agent_input("x", VAULT, now, None, "electrical")
+    unknown = build_tech_agent_input("x", VAULT, now, None, None)
+    assert "Defect category: unknown" in unknown and "Dimensional / fit" in unknown
+    assert not contains_raw_pii(unknown)
+
+
+async def test_category_from_reply_is_kept_on_the_thread(db_path):
+    """Turn 1 has no category; the reply 'Electrical' sets it for the rest of the thread."""
+    ctx = ctx_for(db_path)
+    await run_tech_agent(ctx, "My <PART_TOKEN_1> has a problem.", model=ScriptedModel([("text", "noop")]),
+                         session_db_path=db_path)
+    assert db.get_tech_schedule("t1", db_path)["defect_category"] is None
+    ctx2 = ctx_for(db_path)
+    ctx2.defect_category = "electrical"
+    await run_tech_agent(ctx2, "Electrical.", model=ScriptedModel([("text", "noop")]), session_db_path=db_path)
+    ctx3 = ctx_for(db_path)
+    await run_tech_agent(ctx3, "Tuesday works.", model=ScriptedModel([("text", "noop")]), session_db_path=db_path)
+    assert ctx3.defect_category == "electrical"
+    assert db.get_tech_schedule("t1", db_path)["defect_category"] == "electrical"

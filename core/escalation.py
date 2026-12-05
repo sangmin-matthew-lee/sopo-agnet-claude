@@ -14,7 +14,7 @@ CUSTOMER_INBOX = "CUSTOMER_INBOX"
 SOP_EMPLOYEE_INBOX = "SOP_EMPLOYEE_INBOX"
 
 HOLDING_REPLY = (
-    "Thank you for reaching out. Your message has been forwarded to your account manager and you manager will follow up with you as soon as possible.\n\n"
+    "Thank you for reaching out. Your message has been forwarded to your account manager, who will follow up with you as soon as possible.\n\n"
     "SOPO"
 )
 # For senders with no orders (e.g. a prospect): they have no account manager yet.

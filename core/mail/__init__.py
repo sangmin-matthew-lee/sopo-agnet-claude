@@ -10,7 +10,7 @@ from __future__ import annotations
 from core import db
 from core.mail import threads
 from core.mail.base import AGENT, SENT, SIMULATED, Attachment, MailTransport, OutboundEmail, SendResult
-from core.mail.greeting import first_name, fix_greeting
+from core.mail.greeting import first_name, fix_greeting, fix_sign_off, strip_html
 from core.mail.resend import ResendTransport
 from core.mail.simulated import SimulatedTransport
 
@@ -48,7 +48,7 @@ def send(
     fails closed. Escalations pass best_effort=True: they are logged locally even if not delivered.
     """
     if inbox_type == "CUSTOMER_INBOX" and author == AGENT:  # staff replies keep their own greeting
-        body = fix_greeting(body, first_name(threads.customer_name(thread_id, db_path)))
+        body = fix_sign_off(fix_greeting(strip_html(body), first_name(threads.customer_name(thread_id, db_path))))
     elif inbox_type != "CUSTOMER_INBOX":  # staff see what the customer first asked for, not only the last step
         header = threads.history_header(thread_id, db_path)
         if header:

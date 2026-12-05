@@ -132,7 +132,7 @@ def test_scenario_1_happy_path_messy_regex(client, stub):
     out = send(client, "Hi, I'd like to return ab - 1234 from ord/9988, it's defective.\n\nBest regards,\nJohn")
     assert out["status"] == "RETURN_LABEL_ISSUED" and out["route"] == "C_RETURN_AGENT"
     assert stub["jev_inputs"] == ["Hi, I'd like to return <PART_TOKEN_1> from <ORDER_TOKEN_1>, it's defective."]
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Please attach UPS-RMA-ORD-9988 to AB-1234."
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nPlease attach UPS-RMA-ORD-9988 to AB-1234.\n\nA SAMPLE label PDF is attached for this demo. It is not valid for shipping.\n\nSales Operations Team"
     assert db.find_order("ORD-9988", "AB-1234")["return_label"] == "UPS-RMA-ORD-9988"
     t = db.load_thread("th-1")
     assert t["vault"]["<LABEL_TOKEN_1>"] == "UPS-RMA-ORD-9988" and t["thread_status"] == "RETURN_LABEL_ISSUED"
@@ -147,7 +147,7 @@ def test_scenario_2_missing_order_multi_turn(client, stub):
     ]
     out1 = send(client, "I need to return AB-1234 please.", msg="m-1")
     assert out1["status"] == "AWAITING_CUSTOMER_INFO"
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Which order was AB-1234 on?"
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nWhich order was AB-1234 on?\n\nSales Operations Team"
 
     out2 = send(client, "Sorry, it's ord 9988.\n\nOn Mon SOP wrote:\n> Which order was AB-1234 on?", msg="m-2")
     assert out2["status"] == "RETURN_LABEL_ISSUED"
@@ -184,7 +184,7 @@ def test_scenario_4_angry_customer_escalation(client, stub):
     assert stub["models"] == []  # zero OpenAI calls
     sop = inbox("SOP_EMPLOYEE_INBOX")[0]
     assert "AB-1234" in sop["body"] and "ORD-9988" in sop["body"]  # SOP alert is unmasked
-    assert inbox("CUSTOMER_INBOX")[0]["body"].startswith("Thank you for reaching out")
+    assert inbox("CUSTOMER_INBOX")[0]["body"].startswith("Hi,\n\nThank you for reaching out")
 
 
 def test_scenario_5_spam_blocked(client, stub):
@@ -341,7 +341,7 @@ def test_tech_happy_path_books_meeting(client, stub):
     out = send(client, f"Our ab1234 overheats after 10 minutes. Can we talk {free['spoken']}?")
     assert out["status"] == "MEETING_CONFIRMED" and out["route"] == "C_TECH_AGENT"
     link = db.load_thread("th-1")["vault"]["<LINK_TOKEN_1>"]
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == f"Join at {link}."
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == f"Hi,\n\nJoin at {link}.\n\nSales Operations Team"
     assert len(inbox(tech_agent.ENGINEER_INBOX)) == 1
     assert not contains_raw_pii(stub["models"][0].seen_inputs[0])
 
@@ -508,6 +508,17 @@ def test_denied_return_appeal_goes_to_account_manager_not_engineer(client, stub)
     assert db.load_thread("th-ap")["original_intent"] == "return"  # never overwritten
 
 
+def test_first_message_escalation_shows_its_own_step_in_the_history_header(client, stub):
+    """An angry first message (no original request) still gets a history header naming this message."""
+    stub["jev"] = jev(intent="human_needed", conf=0.9, score=2.0)
+    send(client, "This is unacceptable, get me a manager now!", thread="th-hdr", msg="hdr-1")
+    alert = inbox("SOP_EMPLOYEE_INBOX")[0]
+    assert alert["body"].startswith("========== Thread history ==========")
+    assert "being handled now" in alert["body"]
+    [event] = db.thread_events("th-hdr")  # the early step was completed, not duplicated
+    assert event["status_after"] == "ESCALATED_TO_HUMAN" and event["route"] == "B_ESCALATE"
+
+
 def test_return_thread_defect_reply_stays_with_return_agent(client, stub):
     stub["scripts"] = [APPROVE_SCRIPT, [("tool", "escalate_to_human",
                                          {"reason": "customer wants troubleshooting for <PART_TOKEN_1>"}),
@@ -530,3 +541,18 @@ def test_escalate_tool_after_escalation_is_skipped(db_path):
     assert escalate_to_human_impl(ctx, "asks for a person").startswith("ESCALATED")
     assert escalate_to_human_impl(ctx, "again").startswith("SKIPPED")
     assert len([e for e in db.list_emails() if e["inbox_type"] == "SOP_EMPLOYEE_INBOX"]) == 1
+
+
+def test_jev_defect_category_reaches_the_tech_agent_and_the_invite(client, stub):
+    free = tech_agent.demo_slots()["free_slot"]
+    r = jev(intent="tech_support")
+    r.defect_category, r.defect_confidence = "electrical", 0.9
+    stub["jev"] = r
+    stub["scripts"] = [book_script(free["iso"])]
+    out = send(client, f"Our ab1234 shorts out when powered. Can we talk {free['spoken']}?")
+    assert out["status"] == "MEETING_CONFIRMED"
+    assert db.get_tech_schedule("th-1")["defect_category"] == "electrical"
+    assert "Defect category: Electrical." in str(stub["models"][0].seen_inputs[0])
+    [invite] = inbox(tech_agent.ENGINEER_INBOX)
+    assert "Defect category: Electrical" in invite["body"] and "Defect category: Electrical" in \
+        [e for e in inbox("SOP_EMPLOYEE_INBOX")][0]["body"]
