@@ -393,8 +393,9 @@ def seed_calendar(now: datetime | None = None) -> list[CalendarRow]:
 
 @contextmanager
 def get_conn(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(db_path or DB_PATH)
+    conn = sqlite3.connect(db_path or DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
     try:
         yield conn
         conn.commit()
@@ -405,6 +406,8 @@ def get_conn(db_path: str | None = None) -> Iterator[sqlite3.Connection]:
 def init_db(db_path: str | None = None, seed: bool = True) -> None:
     """Create tables if missing; seed orders only when the table is empty."""
     with get_conn(db_path) as conn:
+        # WAL is persistent in the file; Litestream needs it and it lets readers run during writes.
+        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA + LIVE_SCHEMA)
         _add_columns(conn)
         if seed and conn.execute("SELECT COUNT(*) FROM orders WHERE tester_id IS NULL").fetchone()[0] == 0:

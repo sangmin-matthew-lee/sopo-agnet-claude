@@ -1,0 +1,7 @@
+# Litestream: stream SQLite changes to a replica (a GCS bucket on Cloud Run) so the DB survives
+# idle shutdowns and redeploys. scripts/start.sh sets LITESTREAM_REPLICA_URL from LITESTREAM_BUCKET.
+# GCS auth uses the Cloud Run service account (Application Default Credentials).
+dbs:
+  - path: ${SOP_DB_PATH}
+    replicas:
+      - url: ${LITESTREAM_REPLICA_URL}
