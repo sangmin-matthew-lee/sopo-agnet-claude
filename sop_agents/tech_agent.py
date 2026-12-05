@@ -763,14 +763,13 @@ def send_tech_support_emails_impl(
 
 CATEGORY_QUESTION = (
     "To connect you with the right engineer, which of these best describes the problem?\n"
-    + "\n".join(f"- {label}" for key, label in db.DEFECT_CATEGORIES.items() if key != "other")
+    + "\n".join(f"- {label}" for label in db.ASKABLE_DEFECT_LABELS)
 )
 
 
 def _names_a_category(body: str) -> bool:
     low = body.lower()
-    return sum(label.split(" /")[0].lower() in low for key, label in db.DEFECT_CATEGORIES.items()
-               if key != "other") >= 3  # the list was included, not just one word in passing
+    return sum(label.split(" /")[0].lower() in low for label in db.ASKABLE_DEFECT_LABELS) >= 3  # the list was included, not just one word in passing
 
 
 # -----------SDK tools-----------
@@ -939,7 +938,7 @@ def build_tech_agent_input(
             if defect_category in db.DEFECT_CATEGORIES
             else "Defect category: unknown. If you ask the customer anything (awaiting_customer=true), also "
             "ask which of these best describes the problem: "
-            + ", ".join(v for k, v in db.DEFECT_CATEGORIES.items() if k != "other")
+            + ", ".join(db.ASKABLE_DEFECT_LABELS)
             + "."
         ),
     ]
@@ -970,21 +969,15 @@ async def run_tech_agent(
     model: str | Model | None = None,
     session_db_path: str | None = None,
 ) -> dict[str, Any]:
-    sched = db.get_tech_schedule(ctx.thread_id, ctx.db_path)
-    if not sched or not sched.get(
-        "issue_text"
-    ):  # keep the first description for the engineer's invite
-        sched = db.save_tech_schedule(
-            ctx.thread_id,
-            ctx.customer_email,
-            ctx.db_path,
-            issue_text=ctx.customer_message,
-            status=(sched or {}).get("status", "NEW"),
-        )
+    sched = db.get_tech_schedule(ctx.thread_id, ctx.db_path) or {}
+    fields: dict[str, Any] = {}
+    if not sched.get("issue_text"):  # keep the first description for the engineer's invite
+        fields.update(issue_text=ctx.customer_message, status=sched.get("status", "NEW"))
     if ctx.defect_category and ctx.defect_category != sched.get("defect_category"):
-        sched = db.save_tech_schedule(ctx.thread_id, ctx.customer_email, ctx.db_path,
-                                      defect_category=ctx.defect_category)
-    ctx.defect_category = ctx.defect_category or sched.get("defect_category")
+        fields["defect_category"] = ctx.defect_category  # a confident new category replaces the old one
+    if fields:
+        sched = db.save_tech_schedule(ctx.thread_id, ctx.customer_email, ctx.db_path, **fields)
+    ctx.defect_category = sched.get("defect_category")
     agent_input = build_tech_agent_input(masked_text, ctx.vault, ctx.clock(), sched, ctx.defect_category)
     return await run_agent(
         build_tech_agent(model), ctx, agent_input, session_db_path=session_db_path

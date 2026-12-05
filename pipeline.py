@@ -5,32 +5,29 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
 Emit = Callable[[dict[str, Any]], None]
 
 from core import db, escalation, mail
-from core.escalation import HOLDING_REPLY, NEW_CONTACT_REPLY, Sender
+from core.escalation import Sender
 from core.mail import usage
 from core import scheduling as sch
 from core.jev_router import (
-    INTENT_CONFIDENCE_THRESHOLD,
     NON_SOP,
     RETURN_APPEAL,
     RETURN_APPEAL_STATE,
-    SPAM_THRESHOLD,
     JevResult,
     RouteDecision,
     build_thread_context,
     classify,
     confident_defect,
+    confident_thread_intent,
     route,
 )
 from core.masker import mask_text
 from sop_agents.return_agent import (
     AWAITING_CUSTOMER_INFO,
-    CUSTOMER_INBOX,
     ESCALATED_TO_HUMAN,
     SOP_EMPLOYEE_INBOX,
     SOPSharedContext,
@@ -43,10 +40,6 @@ from sop_agents.tech_agent import (
     TechSupportContext,
     run_tech_agent,
 )
-
-# Re-exported: the sender facts and holding replies live in core.escalation (shared with the agents).
-__all__ = ["HOLDING_REPLY", "NEW_CONTACT_REPLY", "Sender", "process_email", "process_email_stream"]
-
 
 class Trace:
     def __init__(self, emit: Emit | None = None) -> None:
@@ -259,16 +252,10 @@ async def _process(
         thread_context=thread_context,
         jev=jev.to_dict(),
     )
-    if (
-        original_intent is None
-        and jev.source == "jev"
-        and jev.spam_probability < SPAM_THRESHOLD
-        and jev.intent_confidence >= INTENT_CONFIDENCE_THRESHOLD
-        and jev.intent in ("return", "tech_support", "refund")
-        and not (sender.internal or sender.automated)
-    ):
+    first = None if original_intent or sender.internal or sender.automated else confident_thread_intent(jev)
+    if first:
         # What the customer first asked for. Kept for the whole thread, whatever happens next.
-        original_intent = jev.intent
+        original_intent = first
         db.set_original_intent(thread_id, original_intent)
         trace.add("phase2", f"Original request recorded: {original_intent}", local_only=True)
     decision: RouteDecision = route(

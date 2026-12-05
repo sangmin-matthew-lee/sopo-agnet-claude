@@ -147,6 +147,21 @@ def build_thread_context(
     return " ".join(parts) or None
 
 
+THREAD_INTENTS = ("return", "tech_support", "refund")  # what a thread can be "about" (original_intent)
+
+
+def confident_thread_intent(result: "JevResult") -> str | None:
+    """The intent to remember as the thread's original request, if Jev is sure and it isn't spam."""
+    if (
+        result.source == "jev"
+        and result.spam_probability < SPAM_THRESHOLD
+        and result.intent_confidence >= INTENT_CONFIDENCE_THRESHOLD
+        and result.intent in THREAD_INTENTS
+    ):
+        return result.intent
+    return None
+
+
 def confident_defect(result: "JevResult") -> str | None:
     """The defect category if Jev is sure enough to route on it (never 'other')."""
     if (

@@ -56,6 +56,7 @@ class SOPSharedContext:
         False  # set after a security rejection; blocks further outbound customer mail
     )
     labels: dict[str, str] = field(default_factory=dict)  # order_id -> RMA label approved in this run (local)
+    label_token_by_order: dict[str, str] = field(default_factory=dict)  # order_id -> its <LABEL_TOKEN_N>
     lines: list[dict[str, Any]] = field(default_factory=list)  # outcome of each checked line in this run
     requested_parts: set[str] = field(default_factory=set)  # PART tokens in this email: check each one
     verify_attempted: bool = False  # ownership/eligibility check has run in this turn
@@ -106,12 +107,7 @@ def _send(
 
 def label_tokens(ctx: SOPSharedContext) -> list[str]:
     """Tokens of the RMA labels approved in this run, in issue order."""
-    found = []
-    for label in ctx.labels.values():
-        tok = next((t for t, v in ctx.vault.items() if v == label and t.startswith("<LABEL_TOKEN_")), None)
-        if tok and tok not in found:
-            found.append(tok)
-    return found
+    return list(ctx.label_token_by_order.values())
 
 
 def label_pdfs(ctx: SOPSharedContext) -> tuple[mail.Attachment, ...]:
@@ -349,6 +345,7 @@ def verify_order_and_create_label_impl(
         db.set_return_label(order_id, part_number, label, ctx.db_path, quantity)
     label_token = add_to_vault(ctx.vault, "LABEL", label)
     ctx.labels[order_id] = label
+    ctx.label_token_by_order[order_id] = label_token
     ctx.lines.append({**line, "outcome": "APPROVED"})
     ctx.thread_status = RETURN_LABEL_ISSUED
     ctx.return_state = RETURN_ISSUED_STATE

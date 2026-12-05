@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from core import db
+from core.jev_router import RETURN_APPEAL_STATE, RETURN_DENIED_STATE, RETURN_ISSUED_STATE
 
 IN, OUT = "IN", "OUT"
 _MSGID_RE = re.compile(r"<[^<>\s]+>")
@@ -148,9 +149,9 @@ INTENT_LABELS = {
     "non_sop": "Other inquiry",
 }
 RETURN_STATE_LABELS = {
-    "DENIED": "denied under the return policy",
-    "LABEL_ISSUED": "return label issued",
-    "APPEAL_ESCALATED": "denied, customer appealed, handed to a person",
+    RETURN_DENIED_STATE: "denied under the return policy",
+    RETURN_ISSUED_STATE: "return label issued",
+    RETURN_APPEAL_STATE: "denied, customer appealed, handed to a person",
 }
 ROUTE_LABELS = {
     "A_BLOCK": "blocked as spam",
@@ -165,20 +166,19 @@ def history_header(thread_id: str, db_path: str | None = None) -> str:
     """What the customer first asked for and how the thread got here, for the top of staff emails.
 
     Local only (staff mail is never sent to an AI). Empty for a thread with no history yet."""
-    thread = db.load_thread(thread_id, db_path)
-    if thread is None:
+    memory = db.thread_memory(thread_id, db_path)
+    if memory is None:
         return ""
-    original = thread.get("original_intent")
+    original = memory["original_intent"]
     events = db.thread_events(thread_id, db_path)
     if not original and not events:
         return ""
     lines = ["========== Thread history =========="]
     lines.append(f"Original request: {INTENT_LABELS.get(original, original) if original else 'not classified'}")
-    if thread.get("return_state"):
-        lines.append(f"Return: {RETURN_STATE_LABELS.get(thread['return_state'], thread['return_state'])}")
-    sched = db.get_tech_schedule(thread_id, db_path)
-    if sched and sched.get("defect_category"):
-        lines.append(f"Defect category: {db.DEFECT_CATEGORIES.get(sched['defect_category'], sched['defect_category'])}")
+    if memory["return_state"]:
+        lines.append(f"Return: {RETURN_STATE_LABELS.get(memory['return_state'], memory['return_state'])}")
+    if memory["defect_category"]:
+        lines.append(f"Defect category: {db.DEFECT_CATEGORIES.get(memory['defect_category'], memory['defect_category'])}")
     shown = events[-MAX_HISTORY_EVENTS:]
     if len(events) > len(shown):
         lines.append(f"(… {len(events) - len(shown)} earlier messages)")

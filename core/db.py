@@ -195,8 +195,8 @@ _ADDED_COLUMNS = (
     ("mail_messages", "sender_name", "TEXT"),  # incoming: From display name, for the greeting (never sent to AI)
     ("thread_vaults", "paused_from", "TEXT"),  # HUMAN_HANDLING: the status to restore on hand-back
     ("thread_vaults", "human_roles", "TEXT"),  # HUMAN_HANDLING: staff who replied, e.g. "AM,ENGINEER"
-    ("orders", "return_qty", "INTEGER"),
-    ("tech_schedules", "defect_category", "TEXT"),  # one of DEFECT_CATEGORIES, or NULL if not known yet  # units being returned on this line (set with return_label)
+    ("orders", "return_qty", "INTEGER"),  # units being returned on this line (set with return_label)
+    ("tech_schedules", "defect_category", "TEXT"),  # one of DEFECT_CATEGORIES, or NULL if not known yet
     ("thread_vaults", "original_intent", "TEXT"),  # first confident Jev intent; never overwritten
     ("thread_vaults", "return_state", "TEXT"),  # DENIED | LABEL_ISSUED | APPEAL_ESCALATED; survives later statuses
 )
@@ -229,7 +229,7 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _days_ago(days: int) -> str:
+def days_ago(days: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(
         timespec="seconds"
     )
@@ -253,7 +253,7 @@ def seed_orders() -> list[OrderRow]:
             ACCOUNT_MANAGERS["john@acmecorp.com"],
             2,
             "DELIVERED",
-            _days_ago(10),
+            days_ago(10),
             None,
         ),
         (
@@ -263,7 +263,7 @@ def seed_orders() -> list[OrderRow]:
             AM_JOHN,
             1,
             "DELIVERED",
-            _days_ago(45),
+            days_ago(45),
             None,
         ),
         # One order, two lines (a split shipment): GH-3456 is returnable, JK-7890 is past the window.
@@ -274,7 +274,7 @@ def seed_orders() -> list[OrderRow]:
             AM_JOHN,
             3,
             "DELIVERED",
-            _days_ago(8),
+            days_ago(8),
             None,
         ),
         (
@@ -284,7 +284,7 @@ def seed_orders() -> list[OrderRow]:
             AM_JOHN,
             1,
             "DELIVERED",
-            _days_ago(45),
+            days_ago(45),
             None,
         ),
         (
@@ -294,7 +294,7 @@ def seed_orders() -> list[OrderRow]:
             AM_MARY,
             5,
             "SHIPPED",
-            _days_ago(2),
+            days_ago(2),
             None,
         ),
     ]
@@ -319,6 +319,8 @@ DEFECT_CATEGORIES = {
     "software": "Software / configuration",
     "other": "Other",
 }
+# What the customer is asked to choose from ("other" routes nowhere, so it is never offered).
+ASKABLE_DEFECT_LABELS = tuple(label for key, label in DEFECT_CATEGORIES.items() if key != "other")
 
 
 def seed_engineer_skills() -> list[tuple[str, str]]:
@@ -654,6 +656,17 @@ def add_thread_event(
                VALUES (?,?,?,?,?,?,?,?,?)""",
             (thread_id, message_id, now_iso(), intent, intent_conf, route, status_before, status_after, note),
         )
+
+
+def thread_memory(thread_id: str, db_path: str | None = None) -> dict[str, Any] | None:
+    """original_intent, return_state and defect_category of a thread (one query, no vault)."""
+    with get_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT v.original_intent, v.return_state, s.defect_category FROM thread_vaults v "
+            "LEFT JOIN tech_schedules s ON s.thread_id = v.thread_id WHERE v.thread_id = ?",
+            (thread_id,),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 def thread_events(thread_id: str, db_path: str | None = None) -> list[dict[str, Any]]:

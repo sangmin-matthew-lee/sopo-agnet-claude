@@ -311,7 +311,7 @@ def _add_line(db_path, order_id, part, days=5, qty=2, email="john@acmecorp.com")
         conn.execute(
             "INSERT INTO orders (order_id, part_number, customer_email, sop_owner_email, purchased_qty, status, "
             "delivered_at, return_label) VALUES (?,?,?,?,?, 'DELIVERED', ?, NULL)",
-            (order_id, part, email, db.AM_JOHN, qty, db._days_ago(days)),
+            (order_id, part, email, db.AM_JOHN, qty, db.days_ago(days)),
         )
 
 
