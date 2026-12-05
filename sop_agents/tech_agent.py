@@ -66,6 +66,7 @@ class TechSupportContext(SOPSharedContext):
     )  # slots the customer asked for that checked AVAILABLE
     rescheduling: bool = False  # this run is moving an already-booked meeting
     meeting_link_token: str | None = None
+    defect_category: str | None = None  # routes to an engineer with that skill (constant, not PII)
     now: datetime | None = None  # injectable clock for tests
 
     def clock(self) -> datetime:
@@ -248,7 +249,7 @@ def check_meeting_availability_impl(
         local_only=True,
     )
 
-    engineers = db.engineers_for_part(part, ctx.db_path)
+    engineers = db.engineers_for_part(part, ctx.db_path, ctx.defect_category)
     if not engineers:
         _schedule(ctx, part_number=part, am_email=ctx.am_email, status="NO_ENGINEER")
         return _result(
@@ -489,7 +490,7 @@ def book_tech_meeting_impl(ctx: TechSupportContext, part_token: str, start: str)
 
     skip = ctx.thread_id if current else None
     old_engineer = (sched or {}).get("engineer_email") if current else None
-    candidates = db.engineers_for_part(part, ctx.db_path)
+    candidates = db.engineers_for_part(part, ctx.db_path, ctx.defect_category)
     if (
         old_engineer in candidates
     ):  # keep the same engineer when moving, if they're free
@@ -533,6 +534,13 @@ def book_tech_meeting_impl(ctx: TechSupportContext, part_token: str, start: str)
             ctx.db_path,
         )
 
+    ctx.log(
+        "engineer_choice",
+        engineer=engineer,
+        defect_category=ctx.defect_category,
+        skill_match=db.engineer_has_skill(engineer, ctx.defect_category, ctx.db_path),
+        local_only=True,
+    )
     link_token = add_to_vault(ctx.vault, "LINK", link)
     ctx.meeting_link_token = link_token
     ctx.thread_status = MEETING_CONFIRMED
@@ -555,8 +563,10 @@ def book_tech_meeting_impl(ctx: TechSupportContext, part_token: str, start: str)
         db.staff_name(engineer, ctx.db_path),
         db.staff_name(ctx.am_email, ctx.db_path),
     )
+    category = db.DEFECT_CATEGORIES.get(ctx.defect_category or "", "not specified")
     invite = (
         f"When: {when} (30 min)\nJoin: {link}\n\nCustomer: {ctx.customer_email}\nPart: {part}\n"
+        f"Defect category: {category}\n"
         f"Engineer: {eng_name}\nAccount manager: {am_name}\n\n--- Customer's description ---\n{issue}"
     )
     invites = [ENGINEER_INBOX, SOP_EMPLOYEE_INBOX]
@@ -726,6 +736,16 @@ def send_tech_support_emails_impl(
             note="LLM omitted the link token; appended locally",
         )
 
+    if (
+        awaiting_customer
+        and not ctx.defect_category
+        and _booked_start(sched, ctx.clock()) is None  # an engineer is already assigned to a booked meeting
+        and not _names_a_category(customer_body)
+    ):
+        # Deterministic backstop: the category picks the right engineer, so ask for it with the next question.
+        customer_body = customer_body.rstrip() + "\n\n" + CATEGORY_QUESTION
+        ctx.log("category_question_appended", local_only=True)
+
     sent = _dispatch(ctx, customer_subject, customer_body, sop_summary)
     if awaiting_customer:
         ctx.thread_status = AWAITING_CUSTOMER_SCHEDULE
@@ -739,6 +759,18 @@ def send_tech_support_emails_impl(
         ctx.thread_status = "REPLIED"
     ctx.log("dispatch", email_ids=sent, local_only=True)
     return _result(ctx, tool, f"SENT: {len(sent)} email(s) dispatched.")
+
+
+CATEGORY_QUESTION = (
+    "To connect you with the right engineer, which of these best describes the problem?\n"
+    + "\n".join(f"- {label}" for key, label in db.DEFECT_CATEGORIES.items() if key != "other")
+)
+
+
+def _names_a_category(body: str) -> bool:
+    low = body.lower()
+    return sum(label.split(" /")[0].lower() in low for key, label in db.DEFECT_CATEGORIES.items()
+               if key != "other") >= 3  # the list was included, not just one word in passing
 
 
 # -----------SDK tools-----------
@@ -886,6 +918,7 @@ def build_tech_agent_input(
     vault: dict[str, str],
     now: datetime,
     sched: dict[str, Any] | None = None,
+    defect_category: str | None = None,
 ) -> str:
     """Masked message + token names + calendar framing. No real values, names, or emails."""
     days = sch.business_days(now)
@@ -901,6 +934,14 @@ def build_tech_agent_input(
         f"Meetings: 30 minutes, starting on the hour or half hour, "
         f"{sch.DAY_START:%H:%M}-{sch.DAY_END:%H:%M} local time.",
         f"Known PART tokens in this thread: {', '.join(parts) if parts else 'none'}",
+        (
+            f"Defect category: {db.DEFECT_CATEGORIES[defect_category]}."
+            if defect_category in db.DEFECT_CATEGORIES
+            else "Defect category: unknown. If you ask the customer anything (awaiting_customer=true), also "
+            "ask which of these best describes the problem: "
+            + ", ".join(v for k, v in db.DEFECT_CATEGORIES.items() if k != "other")
+            + "."
+        ),
     ]
     offered = (sched or {}).get("offered_slots") or []
     booked = _booked_start(sched, now)
@@ -940,7 +981,11 @@ async def run_tech_agent(
             issue_text=ctx.customer_message,
             status=(sched or {}).get("status", "NEW"),
         )
-    agent_input = build_tech_agent_input(masked_text, ctx.vault, ctx.clock(), sched)
+    if ctx.defect_category and ctx.defect_category != sched.get("defect_category"):
+        sched = db.save_tech_schedule(ctx.thread_id, ctx.customer_email, ctx.db_path,
+                                      defect_category=ctx.defect_category)
+    ctx.defect_category = ctx.defect_category or sched.get("defect_category")
+    agent_input = build_tech_agent_input(masked_text, ctx.vault, ctx.clock(), sched, ctx.defect_category)
     return await run_agent(
         build_tech_agent(model), ctx, agent_input, session_db_path=session_db_path
     )

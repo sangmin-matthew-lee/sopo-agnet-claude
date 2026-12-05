@@ -52,6 +52,21 @@ QUESTIONS: dict[str, Any] = {
             ),
         },
     },
+    "defect_category": {
+        "type": "choice",
+        "instructions": (
+            "If email_body describes a problem with a product, which kind of defect is it? "
+            "Use other when no defect is described or it fits none of these."
+        ),
+        "criteria": {
+            "electrical": "Power, wiring, short circuit, sensor or signal fault, overheating electronics, won't turn on.",
+            "mechanical": "Moving parts, wear, noise, vibration, leaks, seized or broken mechanism.",
+            "dimensional": "Wrong size, doesn't fit or mate, out of tolerance, misaligned holes or threads.",
+            "material": "Cracks, corrosion, discoloration, brittle or contaminated material, finish or coating defects.",
+            "software": "Firmware, settings, configuration, calibration, communication protocol, rebooting or errors.",
+            "other": "No defect described, or a problem that fits none of the other categories.",
+        },
+    },
     "frustration_level": {
         "type": "score",
         "instructions": "How frustrated or angry is the sender in email_body?",
@@ -80,8 +95,9 @@ AWAITING_INFO_CONTEXT = (
 TECH_SCHEDULING_CONTEXT = (
     "email_body is the customer's reply in an existing technical-support thread. We previously offered "
     "meeting times with an engineer, asked for the part number, or already booked a meeting, so a short reply "
-    "that picks a time, proposes a time, says a time does not work, asks to reschedule, or supplies a part "
-    "token is a continuation of the tech support request."
+    "that picks a time, proposes a time, says a time does not work, asks to reschedule, supplies a part "
+    "token, or names the kind of problem (electrical, mechanical / wear, dimensional / fit, material / quality, "
+    "software / configuration) is a continuation of the tech support request."
 )
 
 # Replies on a return thread whose return was denied under the policy.
@@ -131,6 +147,18 @@ def build_thread_context(
     return " ".join(parts) or None
 
 
+def confident_defect(result: "JevResult") -> str | None:
+    """The defect category if Jev is sure enough to route on it (never 'other')."""
+    if (
+        result.source == "jev"
+        and result.defect_category
+        and result.defect_category != "other"
+        and result.defect_confidence >= INTENT_CONFIDENCE_THRESHOLD
+    ):
+        return result.defect_category
+    return None
+
+
 class PIILeakError(RuntimeError):
     """Raised if unmasked PII is about to be sent to an external provider."""
 
@@ -143,6 +171,8 @@ class JevResult:
     frustration_level: float
     intent_probabilities: dict[str, float] = field(default_factory=dict)
     frustration_probabilities: dict[str, float] = field(default_factory=dict)
+    defect_category: str | None = None  # electrical | mechanical | dimensional | material | software | other
+    defect_confidence: float = 0.0
     source: str = "jev"  # "jev" | "fallback_no_api_key" | "fallback_api_error"
     error: str | None = None
     raw: dict[str, Any] | None = None
@@ -185,6 +215,7 @@ def parse_response(data: dict[str, Any]) -> JevResult:
     spam = answers["is_spam_or_injection"]
     intent = answers["intent"]
     frus = answers["frustration_level"]
+    defect = answers.get("defect_category") or {}
     return JevResult(
         spam_probability=float(spam["noul"]),
         intent=str(intent["choice"]),
@@ -196,6 +227,8 @@ def parse_response(data: dict[str, Any]) -> JevResult:
         frustration_probabilities={
             k: float(v) for k, v in (frus.get("probabilities") or {}).items()
         },
+        defect_category=str(defect["choice"]) if defect.get("choice") else None,
+        defect_confidence=float(defect.get("confidence", 0.0)),
         source="jev",
         raw=data,
     )

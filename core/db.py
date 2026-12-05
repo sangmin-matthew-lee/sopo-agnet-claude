@@ -75,6 +75,11 @@ CREATE TABLE IF NOT EXISTS calendar_events (
     kind TEXT NOT NULL,
     thread_id TEXT
 );
+CREATE TABLE IF NOT EXISTS engineer_skills (  -- defect categories an engineer specializes in
+    engineer_email TEXT NOT NULL,
+    category TEXT NOT NULL,
+    PRIMARY KEY (engineer_email, category)
+);
 CREATE TABLE IF NOT EXISTS tech_schedules (
     thread_id TEXT PRIMARY KEY,
     customer_email TEXT NOT NULL,
@@ -190,7 +195,8 @@ _ADDED_COLUMNS = (
     ("mail_messages", "sender_name", "TEXT"),  # incoming: From display name, for the greeting (never sent to AI)
     ("thread_vaults", "paused_from", "TEXT"),  # HUMAN_HANDLING: the status to restore on hand-back
     ("thread_vaults", "human_roles", "TEXT"),  # HUMAN_HANDLING: staff who replied, e.g. "AM,ENGINEER"
-    ("orders", "return_qty", "INTEGER"),  # units being returned on this line (set with return_label)
+    ("orders", "return_qty", "INTEGER"),
+    ("tech_schedules", "defect_category", "TEXT"),  # one of DEFECT_CATEGORIES, or NULL if not known yet  # units being returned on this line (set with return_label)
     ("thread_vaults", "original_intent", "TEXT"),  # first confident Jev intent; never overwritten
     ("thread_vaults", "return_state", "TEXT"),  # DENIED | LABEL_ISSUED | APPEAL_ESCALATED; survives later statuses
 )
@@ -205,6 +211,7 @@ APP_TABLES = (
     "email_attachments",
     "staff",
     "engineer_parts",
+    "engineer_skills",
     "calendar_events",
     "tech_schedules",
     "testers",
@@ -303,6 +310,29 @@ def seed_staff() -> list[StaffRow]:
     ]
 
 
+# Defect categories (Jev `defect_category`). Constants only: safe to send to an AI and to show customers.
+DEFECT_CATEGORIES = {
+    "electrical": "Electrical",
+    "mechanical": "Mechanical / wear",
+    "dimensional": "Dimensional / fit",
+    "material": "Material / quality",
+    "software": "Software / configuration",
+    "other": "Other",
+}
+
+
+def seed_engineer_skills() -> list[tuple[str, str]]:
+    """(engineer_email, category): the defect categories each engineer is best at."""
+    return [
+        (ENG_ALEX, "electrical"),
+        (ENG_ALEX, "software"),
+        (ENG_PRIYA, "mechanical"),
+        (ENG_PRIYA, "dimensional"),
+        (ENG_MARCO, "material"),
+        (ENG_MARCO, "mechanical"),
+    ]
+
+
 def seed_engineer_parts() -> list[EngineerPartRow]:
     """(engineer_email, part_number, priority) — lower priority number is asked first."""
     return [
@@ -377,6 +407,8 @@ def init_db(db_path: str | None = None, seed: bool = True) -> None:
         _add_columns(conn)
         if seed and conn.execute("SELECT COUNT(*) FROM orders WHERE tester_id IS NULL").fetchone()[0] == 0:
             _seed_orders(conn)
+        if seed and conn.execute("SELECT COUNT(*) FROM engineer_skills").fetchone()[0] == 0:
+            conn.executemany("INSERT OR IGNORE INTO engineer_skills VALUES (?,?)", seed_engineer_skills())
         if seed and conn.execute("SELECT COUNT(*) FROM staff").fetchone()[0] == 0:
             conn.executemany("INSERT INTO staff VALUES (?,?,?)", seed_staff())
             conn.executemany(
@@ -471,6 +503,7 @@ def reset_db(db_path: str | None = None) -> None:
         conn.executemany("INSERT OR IGNORE INTO staff VALUES (?,?,?)", seed_staff())
         conn.execute("DELETE FROM engineer_parts WHERE part_number IN (SELECT part_number FROM orders WHERE tester_id IS NULL)")
         conn.executemany("INSERT OR IGNORE INTO engineer_parts VALUES (?,?,?)", seed_engineer_parts())
+        conn.executemany("INSERT OR IGNORE INTO engineer_skills VALUES (?,?)", seed_engineer_skills())
         _seed_calendar(conn)
 
 
@@ -893,13 +926,29 @@ def part_exists(part_number: str, db_path: str | None = None) -> bool:
         )
 
 
-def engineers_for_part(part_number: str, db_path: str | None = None) -> list[str]:
+def engineers_for_part(
+    part_number: str, db_path: str | None = None, category: str | None = None
+) -> list[str]:
+    """Engineers who know this part, best first. With a defect `category`, those with that skill come
+    first (then by priority); the others stay as a fallback. Never an engineer who doesn't know the part."""
     with get_conn(db_path) as conn:
         rows = conn.execute(
-            "SELECT engineer_email FROM engineer_parts WHERE part_number = ? ORDER BY priority, engineer_email",
-            (part_number,),
+            """SELECT p.engineer_email FROM engineer_parts p
+               LEFT JOIN engineer_skills k ON k.engineer_email = p.engineer_email AND k.category = ?
+               WHERE p.part_number = ?
+               ORDER BY (k.category IS NULL), p.priority, p.engineer_email""",
+            (category, part_number),
         ).fetchall()
     return [r[0] for r in rows]
+
+
+def engineer_has_skill(engineer_email: str, category: str | None, db_path: str | None = None) -> bool:
+    if not category:
+        return False
+    with get_conn(db_path) as conn:
+        return conn.execute(
+            "SELECT 1 FROM engineer_skills WHERE engineer_email = ? AND category = ?", (engineer_email, category)
+        ).fetchone() is not None
 
 
 def staff_name(email: str, db_path: str | None = None) -> str:
@@ -1006,6 +1055,7 @@ def save_tech_schedule(
         "meeting_link": None,
         "issue_text": None,
         "status": "NEW",
+        "defect_category": None,
     }
     cur.update(fields)
     cur["updated_at"] = now_iso()
@@ -1013,8 +1063,9 @@ def save_tech_schedule(
         conn.execute(
             """INSERT OR REPLACE INTO tech_schedules
                (thread_id, customer_email, part_number, am_email, engineer_email, rounds,
-                offered_slots_json, meeting_start, meeting_link, issue_text, status, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                offered_slots_json, meeting_start, meeting_link, issue_text, status, updated_at,
+                defect_category)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 cur["thread_id"],
                 cur["customer_email"],
@@ -1028,6 +1079,7 @@ def save_tech_schedule(
                 cur["issue_text"],
                 cur["status"],
                 cur["updated_at"],
+                cur.get("defect_category"),
             ),
         )
     return cur

@@ -264,3 +264,18 @@ def test_intent_criteria_cover_human_request_and_shipping_damage():
     from core.jev_router import QUESTIONS
     c = QUESTIONS["intent"]["criteria"]
     assert "someone who can help" in c["human_needed"] and "damaged" in c["return"]
+
+
+def test_defect_category_parsed_and_confidence_gated():
+    from core.jev_router import QUESTIONS, confident_defect
+    assert set(QUESTIONS["defect_category"]["criteria"]) == {
+        "electrical", "mechanical", "dimensional", "material", "software", "other"}
+    payload = jev_payload(intent="tech_support")
+    payload["answers"]["defect_category"] = {"type": "choice", "choice": "mechanical", "confidence": 0.8}
+    r = parse_response(payload)
+    assert (r.defect_category, r.defect_confidence) == ("mechanical", 0.8) and confident_defect(r) == "mechanical"
+    payload["answers"]["defect_category"] = {"type": "choice", "choice": "mechanical", "confidence": 0.4}
+    assert confident_defect(parse_response(payload)) is None
+    payload["answers"]["defect_category"] = {"type": "choice", "choice": "other", "confidence": 0.9}
+    assert confident_defect(parse_response(payload)) is None
+    assert parse_response(jev_payload()).defect_category is None  # older responses without the question

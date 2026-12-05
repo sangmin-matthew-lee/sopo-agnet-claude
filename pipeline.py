@@ -24,6 +24,7 @@ from core.jev_router import (
     RouteDecision,
     build_thread_context,
     classify,
+    confident_defect,
     route,
 )
 from core.masker import mask_text
@@ -322,6 +323,7 @@ async def _process(
             vault=dict(m.vault),
             emit=emit,
             customer_message=m.clean_text,
+            defect_category=confident_defect(jev),
         )
         ctx, run_agent = tech_ctx, lambda: run_tech_agent(tech_ctx, m.masked_text)
     else:

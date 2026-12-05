@@ -176,6 +176,9 @@ def history_header(thread_id: str, db_path: str | None = None) -> str:
     lines.append(f"Original request: {INTENT_LABELS.get(original, original) if original else 'not classified'}")
     if thread.get("return_state"):
         lines.append(f"Return: {RETURN_STATE_LABELS.get(thread['return_state'], thread['return_state'])}")
+    sched = db.get_tech_schedule(thread_id, db_path)
+    if sched and sched.get("defect_category"):
+        lines.append(f"Defect category: {db.DEFECT_CATEGORIES.get(sched['defect_category'], sched['defect_category'])}")
     shown = events[-MAX_HISTORY_EVENTS:]
     if len(events) > len(shown):
         lines.append(f"(… {len(events) - len(shown)} earlier messages)")

@@ -530,3 +530,18 @@ def test_escalate_tool_after_escalation_is_skipped(db_path):
     assert escalate_to_human_impl(ctx, "asks for a person").startswith("ESCALATED")
     assert escalate_to_human_impl(ctx, "again").startswith("SKIPPED")
     assert len([e for e in db.list_emails() if e["inbox_type"] == "SOP_EMPLOYEE_INBOX"]) == 1
+
+
+def test_jev_defect_category_reaches_the_tech_agent_and_the_invite(client, stub):
+    free = tech_agent.demo_slots()["free_slot"]
+    r = jev(intent="tech_support")
+    r.defect_category, r.defect_confidence = "electrical", 0.9
+    stub["jev"] = r
+    stub["scripts"] = [book_script(free["iso"])]
+    out = send(client, f"Our ab1234 shorts out when powered. Can we talk {free['spoken']}?")
+    assert out["status"] == "MEETING_CONFIRMED"
+    assert db.get_tech_schedule("th-1")["defect_category"] == "electrical"
+    assert "Defect category: Electrical." in str(stub["models"][0].seen_inputs[0])
+    [invite] = inbox(tech_agent.ENGINEER_INBOX)
+    assert "Defect category: Electrical" in invite["body"] and "Defect category: Electrical" in \
+        [e for e in inbox("SOP_EMPLOYEE_INBOX")][0]["body"]
