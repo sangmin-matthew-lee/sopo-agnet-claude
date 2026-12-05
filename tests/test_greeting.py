@@ -12,10 +12,16 @@ def test_greeting_uses_the_customer_name_or_none():
     assert fix_greeting("\nHello John!\nOk", "Matthew") == "\nHi Matthew,\nOk"
 
 
-def test_non_greeting_first_lines_are_left_alone():
-    for body in ("Your return label is ready.", "Hi, I checked your order and it is eligible.",
+def test_openings_that_already_greet_are_left_alone():
+    for body in ("Hi, I checked your order and it is eligible.",
                  "Hello and thank you for reaching out to us today.", ""):
         assert fix_greeting(body, "Matthew") == body
+
+
+def test_an_email_without_a_greeting_gets_one():
+    """Real run: the agent's reply started 'Your return label number is …' with no greeting."""
+    assert fix_greeting("Your return label is ready.", "Matthew") == "Hi Matthew,\n\nYour return label is ready."
+    assert fix_greeting("\nThank you for reaching out.", None) == "Hi,\n\nThank you for reaching out."
 
 
 def test_first_name_only_from_a_real_looking_name():

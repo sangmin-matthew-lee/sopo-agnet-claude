@@ -101,7 +101,7 @@ def test_send_emails_unmasks_tokens(db_path):
     assert out.startswith("SENT: 2")
     cust = inbox(db_path, "CUSTOMER_INBOX")[0]
     assert cust["subject"] == "Return for ORD-9988"
-    assert cust["body"] == "Use label UPS-RMA-ORD-9988 for AB-1234."
+    assert cust["body"] == "Hi,\n\nUse label UPS-RMA-ORD-9988 for AB-1234."
     assert cust["recipient_email"] == "john@acmecorp.com"
     sop = inbox(db_path, "SOP_EMPLOYEE_INBOX")[0]
     assert sop["body"] == "Label UPS-RMA-ORD-9988 issued." and sop["recipient_email"] == db.AM_JOHN
@@ -113,7 +113,7 @@ def test_send_missing_info_sets_awaiting(db_path):
     out = send_return_emails_impl(ctx, "Need your order number", "Which order was <PART_TOKEN_1> on?", "", True)
     assert out.startswith("SENT: 1")
     assert ctx.thread_status == "AWAITING_CUSTOMER_INFO"
-    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Which order was AB-1234 on?"
+    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nWhich order was AB-1234 on?"
 
 
 # ------------------------------------------------------- SDK wiring
@@ -146,7 +146,7 @@ async def test_end_to_end_runner_with_session_never_leaks_pii(db_path):
     out = await run_return_agent(ctx, "return <PART_TOKEN_1> from <ORDER_TOKEN_1>", model=model)
     assert out["final_output"] == "Issued label and emailed customer."
     assert ctx.thread_status == "RETURN_LABEL_ISSUED"
-    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Attach label UPS-RMA-ORD-9988 to AB-1234."
+    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nAttach label UPS-RMA-ORD-9988 to AB-1234."
     # Nothing the model saw contained raw order/part/label values.
     for seen in model.seen_inputs:
         assert not contains_raw_pii(seen), seen
@@ -187,7 +187,7 @@ def test_label_not_duplicated_when_present(db_path):
     ctx = ctx_for(db_path)
     verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
     send_return_emails_impl(ctx, "Your return", "Label: <LABEL_TOKEN_1>.", "", False)
-    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Label: UPS-RMA-ORD-9988."
+    assert inbox(db_path, "CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nLabel: UPS-RMA-ORD-9988."
 
 
 def test_instructions_describe_the_sample_attachment():

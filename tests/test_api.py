@@ -132,7 +132,7 @@ def test_scenario_1_happy_path_messy_regex(client, stub):
     out = send(client, "Hi, I'd like to return ab - 1234 from ord/9988, it's defective.\n\nBest regards,\nJohn")
     assert out["status"] == "RETURN_LABEL_ISSUED" and out["route"] == "C_RETURN_AGENT"
     assert stub["jev_inputs"] == ["Hi, I'd like to return <PART_TOKEN_1> from <ORDER_TOKEN_1>, it's defective."]
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Please attach UPS-RMA-ORD-9988 to AB-1234."
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nPlease attach UPS-RMA-ORD-9988 to AB-1234."
     assert db.find_order("ORD-9988", "AB-1234")["return_label"] == "UPS-RMA-ORD-9988"
     t = db.load_thread("th-1")
     assert t["vault"]["<LABEL_TOKEN_1>"] == "UPS-RMA-ORD-9988" and t["thread_status"] == "RETURN_LABEL_ISSUED"
@@ -147,7 +147,7 @@ def test_scenario_2_missing_order_multi_turn(client, stub):
     ]
     out1 = send(client, "I need to return AB-1234 please.", msg="m-1")
     assert out1["status"] == "AWAITING_CUSTOMER_INFO"
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Which order was AB-1234 on?"
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == "Hi,\n\nWhich order was AB-1234 on?"
 
     out2 = send(client, "Sorry, it's ord 9988.\n\nOn Mon SOP wrote:\n> Which order was AB-1234 on?", msg="m-2")
     assert out2["status"] == "RETURN_LABEL_ISSUED"
@@ -184,7 +184,7 @@ def test_scenario_4_angry_customer_escalation(client, stub):
     assert stub["models"] == []  # zero OpenAI calls
     sop = inbox("SOP_EMPLOYEE_INBOX")[0]
     assert "AB-1234" in sop["body"] and "ORD-9988" in sop["body"]  # SOP alert is unmasked
-    assert inbox("CUSTOMER_INBOX")[0]["body"].startswith("Thank you for reaching out")
+    assert inbox("CUSTOMER_INBOX")[0]["body"].startswith("Hi,\n\nThank you for reaching out")
 
 
 def test_scenario_5_spam_blocked(client, stub):
@@ -341,7 +341,7 @@ def test_tech_happy_path_books_meeting(client, stub):
     out = send(client, f"Our ab1234 overheats after 10 minutes. Can we talk {free['spoken']}?")
     assert out["status"] == "MEETING_CONFIRMED" and out["route"] == "C_TECH_AGENT"
     link = db.load_thread("th-1")["vault"]["<LINK_TOKEN_1>"]
-    assert inbox("CUSTOMER_INBOX")[0]["body"] == f"Join at {link}."
+    assert inbox("CUSTOMER_INBOX")[0]["body"] == f"Hi,\n\nJoin at {link}."
     assert len(inbox(tech_agent.ENGINEER_INBOX)) == 1
     assert not contains_raw_pii(stub["models"][0].seen_inputs[0])
 
