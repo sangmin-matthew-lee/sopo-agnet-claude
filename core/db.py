@@ -153,6 +153,18 @@ CREATE TABLE IF NOT EXISTS email_usage (     -- local count of Resend quota use 
     thread_id TEXT,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS thread_events (   -- one row per processed customer message (no PII)
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    message_id TEXT,
+    at TEXT NOT NULL,
+    intent TEXT,
+    intent_conf REAL,
+    route TEXT,
+    status_before TEXT,
+    status_after TEXT,
+    note TEXT
+);
 CREATE TABLE IF NOT EXISTS thread_traces (   -- X-Ray of live threads (the sandbox streams it instead)
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     thread_id TEXT NOT NULL,
@@ -178,6 +190,8 @@ _ADDED_COLUMNS = (
     ("mail_messages", "sender_name", "TEXT"),  # incoming: From display name, for the greeting (never sent to AI)
     ("thread_vaults", "paused_from", "TEXT"),  # HUMAN_HANDLING: the status to restore on hand-back
     ("thread_vaults", "human_roles", "TEXT"),  # HUMAN_HANDLING: staff who replied, e.g. "AM,ENGINEER"
+    ("thread_vaults", "original_intent", "TEXT"),  # first confident Jev intent; never overwritten
+    ("thread_vaults", "return_state", "TEXT"),  # DENIED | LABEL_ISSUED | APPEAL_ESCALATED; survives later statuses
 )
 
 SIMULATED_SOURCE, LIVE_SOURCE = "simulated", "live"
@@ -199,6 +213,7 @@ APP_TABLES = (
     "internal_inbox",
     "email_usage",
     "thread_traces",
+    "thread_events",
 )
 
 
@@ -423,6 +438,7 @@ def reset_db(db_path: str | None = None) -> None:
         conn.execute(f"DELETE FROM tech_schedules WHERE thread_id NOT IN {live}")
         conn.execute(f"DELETE FROM calendar_events WHERE kind = 'BUSY' OR thread_id IS NULL OR thread_id NOT IN {live}")
         conn.execute(f"DELETE FROM thread_traces WHERE thread_id NOT IN {live}")
+        conn.execute(f"DELETE FROM thread_events WHERE thread_id NOT IN {live}")
         conn.execute("DELETE FROM simulated_emails WHERE source != 'live'")
         conn.execute("DELETE FROM email_attachments WHERE email_id NOT IN (SELECT id FROM simulated_emails)")
         conn.execute("DELETE FROM thread_vaults WHERE source != 'live'")
@@ -443,7 +459,7 @@ def reset_live(db_path: str | None = None) -> None:
     with get_conn(db_path) as conn:
         live = _LIVE_THREADS
         _delete_agent_sessions(conn, f"session_id IN {live}")
-        for table in ("processed_messages", "tech_schedules", "calendar_events", "thread_traces"):
+        for table in ("processed_messages", "tech_schedules", "calendar_events", "thread_traces", "thread_events"):
             conn.execute(f"DELETE FROM {table} WHERE thread_id IN {live}")
         conn.execute("DELETE FROM simulated_emails WHERE source = 'live'")
         conn.execute("DELETE FROM email_attachments WHERE email_id NOT IN (SELECT id FROM simulated_emails)")
@@ -463,7 +479,7 @@ def reset_tester(tester_id: int, email: str, db_path: str | None = None) -> None
         mine = "(SELECT thread_id FROM thread_vaults WHERE source = 'live' AND lower(customer_email) = lower(?))"
         _delete_agent_sessions_for(conn, mine, email)
         for table in ("processed_messages", "tech_schedules", "calendar_events", "thread_traces",
-                      "mail_messages", "internal_inbox", "inbound_log"):
+                      "thread_events", "mail_messages", "internal_inbox", "inbound_log"):
             conn.execute(f"DELETE FROM {table} WHERE thread_id IN {mine}", (email,))
         conn.execute(f"DELETE FROM simulated_emails WHERE source = 'live' AND thread_id IN {mine}", (email,))
         conn.execute("DELETE FROM email_attachments WHERE email_id NOT IN (SELECT id FROM simulated_emails)")
@@ -546,6 +562,53 @@ def set_thread_status(
             "UPDATE thread_vaults SET thread_status = ?, updated_at = ? WHERE thread_id = ?",
             (thread_status, now_iso(), thread_id),
         )
+
+
+def set_original_intent(thread_id: str, intent: str, db_path: str | None = None) -> None:
+    """Record what the customer first asked for. Set once; later messages never change it."""
+    with get_conn(db_path) as conn:
+        conn.execute(
+            "UPDATE thread_vaults SET original_intent = ? WHERE thread_id = ? AND original_intent IS NULL",
+            (intent, thread_id),
+        )
+
+
+def set_return_state(thread_id: str, state: str, db_path: str | None = None) -> None:
+    with get_conn(db_path) as conn:
+        conn.execute("UPDATE thread_vaults SET return_state = ? WHERE thread_id = ?", (state, thread_id))
+
+
+def add_thread_event(
+    thread_id: str,
+    message_id: str | None,
+    *,
+    intent: str | None,
+    intent_conf: float | None,
+    route: str | None,
+    status_before: str | None,
+    status_after: str | None,
+    note: str | None = None,
+    db_path: str | None = None,
+) -> None:
+    with get_conn(db_path) as conn:
+        conn.execute(
+            """INSERT INTO thread_events
+               (thread_id, message_id, at, intent, intent_conf, route, status_before, status_after, note)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (thread_id, message_id, now_iso(), intent, intent_conf, route, status_before, status_after, note),
+        )
+
+
+def thread_events(thread_id: str, db_path: str | None = None) -> list[dict[str, Any]]:
+    with get_conn(db_path) as conn:
+        return [
+            dict(r)
+            for r in conn.execute(
+                "SELECT at, intent, intent_conf, route, status_before, status_after, note "
+                "FROM thread_events WHERE thread_id = ? ORDER BY id",
+                (thread_id,),
+            )
+        ]
 
 
 HUMAN_HANDLING = "HUMAN_HANDLING"  # a person replied from the tester dashboard; the agent stays quiet

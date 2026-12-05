@@ -138,3 +138,57 @@ def transcript(thread_id: str, db_path: str | None = None) -> str:
         to = f"\nTo: {m['recipient']}" if m["recipient"] else ""
         parts.append(f"From: {sender}{to}\nDate: {m['created_at']}\nSubject: {m['subject']}\n\n{body.strip()}")
     return "---------- Conversation so far (newest first) ----------\n\n" + "\n\n- - -\n\n".join(parts)
+
+
+INTENT_LABELS = {
+    "return": "Return",
+    "tech_support": "Tech support",
+    "refund": "Refund",
+    "human_needed": "Asked for a person",
+    "non_sop": "Other inquiry",
+}
+RETURN_STATE_LABELS = {
+    "DENIED": "denied under the return policy",
+    "LABEL_ISSUED": "return label issued",
+    "APPEAL_ESCALATED": "denied, customer appealed, handed to a person",
+}
+ROUTE_LABELS = {
+    "A_BLOCK": "blocked as spam",
+    "B_ESCALATE": "to a person",
+    "C_RETURN_AGENT": "Return agent",
+    "C_TECH_AGENT": "Tech agent",
+}
+MAX_HISTORY_EVENTS = 8
+
+
+def history_header(thread_id: str, db_path: str | None = None) -> str:
+    """What the customer first asked for and how the thread got here, for the top of staff emails.
+
+    Local only (staff mail is never sent to an AI). Empty for a thread with no history yet."""
+    thread = db.load_thread(thread_id, db_path)
+    if thread is None:
+        return ""
+    original = thread.get("original_intent")
+    events = db.thread_events(thread_id, db_path)
+    if not original and not events:
+        return ""
+    lines = ["========== Thread history =========="]
+    lines.append(f"Original request: {INTENT_LABELS.get(original, original) if original else 'not classified'}")
+    if thread.get("return_state"):
+        lines.append(f"Return: {RETURN_STATE_LABELS.get(thread['return_state'], thread['return_state'])}")
+    shown = events[-MAX_HISTORY_EVENTS:]
+    if len(events) > len(shown):
+        lines.append(f"(… {len(events) - len(shown)} earlier messages)")
+    for e in shown:
+        what = INTENT_LABELS.get(e["intent"], e["intent"] or "?")
+        route = ROUTE_LABELS.get(e["route"], e["route"] or "")
+        step = f"{e['at'][:16].replace('T', ' ')}  {what}"
+        if route:
+            step += f" → {route}"
+        if e["status_after"]:
+            step += f" → {e['status_after']}"
+        if e["note"]:
+            step += f" ({e['note']})"
+        lines.append(step)
+    lines.append("====================================")
+    return "\n".join(lines)

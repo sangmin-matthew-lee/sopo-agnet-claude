@@ -122,7 +122,7 @@ def test_agent_definition():
     agent = build_return_agent()
     assert agent.model == "gpt-4o-mini"
     names = {t.name for t in agent.tools}
-    assert names == {"verify_order_and_create_label", "send_return_emails"}
+    assert names == {"verify_order_and_create_label", "send_return_emails", "escalate_to_human"}
     for t in agent.tools:  # ctx must be hidden from the schema sent to OpenAI
         assert "ctx" not in t.params_json_schema["properties"]
 

@@ -26,6 +26,7 @@ from sop_agents.return_agent import (
     _dispatch,
     _resolve,
     _send,
+    escalate_to_human,
     guard_tool_result,
     run_agent,
 )
@@ -57,9 +58,6 @@ NEW_CONTACT_REPLY = (
 class TechSupportContext(SOPSharedContext):
     """Local-only state for the Tech Support Agent. Never serialized to the LLM."""
 
-    customer_message: str = (
-        ""  # cleaned (unmasked) text of this email, for the engineer's invite
-    )
     part_number: str | None = None
     am_email: str | None = None
     availability_checked: bool = False
@@ -864,6 +862,8 @@ Procedure:
    and the meeting link token verbatim.
 4. Never email or ask the engineer anything; invites and updates are sent automatically when you book. Call
    send_tech_support_emails at most once. Finish with one short sentence describing what you did.
+5. If the customer asks for a person or for something you cannot do (a return, a refund, a price), call
+   escalate_to_human instead of send_tech_support_emails.
 Start customer emails with "Hi," and no name. Names in the customer's email are usually our staff
 (e.g. "Hi Sarah"); never greet the customer with them.
 Sign customer emails as "Sales Operations Team".
@@ -875,7 +875,7 @@ def build_tech_agent(model: str | Model | None = None) -> Agent[TechSupportConte
         name="Tech Support Agent",
         instructions=TECH_AGENT_INSTRUCTIONS,
         model=model or TECH_AGENT_MODEL,
-        tools=[check_meeting_availability, book_tech_meeting, send_tech_support_emails],
+        tools=[check_meeting_availability, book_tech_meeting, send_tech_support_emails, escalate_to_human],
         # One tool call per model turn: the ownership/calendar check always finishes before booking or email.
         model_settings=ModelSettings(parallel_tool_calls=False),
     )

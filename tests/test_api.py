@@ -463,3 +463,70 @@ def test_openai_guard_fails_closed_to_human(client, stub, monkeypatch):
     errors = [s for s in out["trace"] if s.get("error")]
     assert errors and "PIILeakError" in errors[0]["error"]
     assert inbox(tech_agent.ENGINEER_INBOX) == []
+
+
+# ------------------------------------------------- feedback: denied return appeal, history
+
+DENY_SCRIPT = [
+    ("tool", "verify_order_and_create_label",
+     {"order_token": "<ORDER_TOKEN_1>", "part_token": "<PART_TOKEN_1>", "quantity": 1}),
+    ("tool", "send_return_emails", {
+        "customer_subject": "About your return of <PART_TOKEN_1>",
+        "customer_body": "Hi,\n\nSorry, <ORDER_TOKEN_1> is outside the 30-day return window.",
+        "sop_summary": "Return denied for <PART_TOKEN_1>/<ORDER_TOKEN_1> (outside window).",
+        "request_missing_info": False}),
+    ("text", "done"),
+]
+
+
+def test_denied_return_appeal_goes_to_account_manager_not_engineer(client, stub):
+    """The tester's case: denied (past window), then 'it arrived late and damaged', then 'can someone help?'."""
+    stub["scripts"] = [DENY_SCRIPT]
+    out = send(client, "I'd like to return CD-5678 from ORD-1111.", thread="th-ap", msg="ap-1")
+    assert out["status"] == "RETURN_DENIED"
+    t = db.load_thread("th-ap")
+    assert t["original_intent"] == "return" and t["return_state"] == "DENIED"
+
+    stub["jev"] = jev(intent="tech_support", conf=0.9)  # Jev reads the damage claim as a defect
+    out = send(client, "It arrived 3 weeks late and the housing is cracked.", thread="th-ap", msg="ap-2")
+    assert out["status"] == "ESCALATED_TO_HUMAN" and out["route"] == "B_ESCALATE"
+    assert stub["scripts"] == [] and len(stub["models"]) == 1  # no agent ran: no engineer, no re-denial
+    assert db.get_tech_schedule("th-ap") is None
+    alert = inbox("SOP_EMPLOYEE_INBOX")[0]
+    assert alert["recipient_email"] == db.AM_JOHN and "Return appeal after denial" in alert["subject"]
+    assert "Original request: Return" in alert["body"] and "outside the 30-day return window" in alert["body"]
+    assert "cracked" in alert["body"]
+    assert db.load_thread("th-ap")["return_state"] == "APPEAL_ESCALATED"
+
+    stub["jev"] = jev(intent="return", conf=0.9)
+    out = send(client, "Is there someone who can help me with this?", thread="th-ap", msg="ap-3")
+    assert out["status"] == "ESCALATED_TO_HUMAN" and len(stub["models"]) == 1
+
+    events = db.thread_events("th-ap")
+    assert [e["status_after"] for e in events] == ["RETURN_DENIED", "ESCALATED_TO_HUMAN", "ESCALATED_TO_HUMAN"]
+    assert [e["intent"] for e in events] == ["return", "tech_support", "return"]
+    assert db.load_thread("th-ap")["original_intent"] == "return"  # never overwritten
+
+
+def test_return_thread_defect_reply_stays_with_return_agent(client, stub):
+    stub["scripts"] = [APPROVE_SCRIPT, [("tool", "escalate_to_human",
+                                         {"reason": "customer wants troubleshooting for <PART_TOKEN_1>"}),
+                                        ("text", "handed off")]]
+    send(client, "Return AB-1234 from ORD-9988 please.", thread="th-rt", msg="rt-1")
+    stub["jev"] = jev(intent="tech_support", conf=0.9)
+    out = send(client, "Also it overheats, can an engineer look at it?", thread="th-rt", msg="rt-2")
+    assert out["route"] == "C_RETURN_AGENT" and out["status"] == "ESCALATED_TO_HUMAN"
+    assert db.get_tech_schedule("th-rt") is None
+    alert = inbox("SOP_EMPLOYEE_INBOX")[0]
+    assert alert["recipient_email"] == db.AM_JOHN
+    assert "troubleshooting for AB-1234" in alert["body"]  # unmasked locally
+    assert inbox("CUSTOMER_INBOX")[0]["subject"] == "We've received your message"
+
+
+def test_escalate_tool_after_escalation_is_skipped(db_path):
+    from sop_agents.return_agent import SOPSharedContext, escalate_to_human_impl
+    db.save_thread("th-x", "john@acmecorp.com", {}, "PROCESSING")
+    ctx = SOPSharedContext(thread_id="th-x", customer_email="john@acmecorp.com", vault={}, customer_message="help")
+    assert escalate_to_human_impl(ctx, "asks for a person").startswith("ESCALATED")
+    assert escalate_to_human_impl(ctx, "again").startswith("SKIPPED")
+    assert len([e for e in db.list_emails() if e["inbox_type"] == "SOP_EMPLOYEE_INBOX"]) == 1
