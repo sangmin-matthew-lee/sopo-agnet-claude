@@ -59,6 +59,7 @@ class SOPSharedContext:
     label_token_by_order: dict[str, str] = field(default_factory=dict)  # order_id -> its <LABEL_TOKEN_N>
     lines: list[dict[str, Any]] = field(default_factory=list)  # outcome of each checked line in this run
     requested_parts: set[str] = field(default_factory=set)  # PART tokens in this email: check each one
+    parts_flagged: set[str] = field(default_factory=set)  # unchecked parts already pointed out once (not returned)
     verify_attempted: bool = False  # ownership/eligibility check has run in this turn
     customer_message: str = ""  # cleaned (unmasked) text of this email: escalations and the engineer's invite
     return_state: str | None = None  # DENIED | LABEL_ISSUED, saved to thread_vaults.return_state
@@ -256,6 +257,10 @@ def verify_order_and_create_label_impl(
             "quantity": quantity,
         },
     )
+    if ctx.locked or ctx.thread_status == ESCALATED_TO_HUMAN:  # a person owns the thread now: no new labels
+        result = "SKIPPED: this thread is with a person; no label was created. Just stop."
+        ctx.log("tool_result", tool="verify_order_and_create_label", result=result)
+        return result
     ctx.verify_attempted = True
 
     order_id = _resolve(ctx, order_token, "ORDER")
@@ -319,7 +324,8 @@ def verify_order_and_create_label_impl(
         ctx.lines.append({**line, "outcome": "INELIGIBLE", "reasons": reasons})
         if not ctx.labels:  # nothing approved (yet) in this run
             ctx.thread_status = RETURN_DENIED
-            ctx.return_state = RETURN_DENIED_STATE
+            if ctx.return_state != RETURN_ISSUED_STATE:  # a label from an earlier message stays issued
+                ctx.return_state = RETURN_DENIED_STATE
         ctx.return_note = "; ".join(reasons)
         result = (
             f"INELIGIBLE: return for {part_token} on {order_token} denied: "
@@ -423,6 +429,10 @@ def send_return_emails_impl(
         result = "SKIPPED: this thread is locked after a security rejection; no emails were sent."
         ctx.log("tool_result", tool="send_return_emails", result=result)
         return result
+    if ctx.thread_status == ESCALATED_TO_HUMAN:
+        result = "SKIPPED: this thread was handed to a person; no emails were sent. Just stop."
+        ctx.log("tool_result", tool="send_return_emails", result=result)
+        return result
 
     # Never email a sender about an order before the 3-way ownership check has run.
     if (
@@ -440,11 +450,14 @@ def send_return_emails_impl(
 
     # Every part named in this email must be checked before we answer (bulk returns).
     checked = {ln.get("part_token") for ln in ctx.lines}
-    unchecked = sorted(ctx.requested_parts - checked)
+    # Asked once only: a part the customer merely mentioned ("the CD-5678 is fine") must not get a label.
+    unchecked = sorted(ctx.requested_parts - checked - ctx.parts_flagged)
     if ctx.verify_attempted and unchecked and tokens_of(ctx.vault, "ORDER") and not request_missing_info:
+        ctx.parts_flagged.update(unchecked)
         result = (
-            f"BLOCKED: the customer also asked about {', '.join(unchecked)}; call verify_order_and_create_label "
-            "for each of them (with its order token) first. No emails were sent."
+            f"BLOCKED: the email also mentions {', '.join(unchecked)}. If the customer wants to return it, call "
+            "verify_order_and_create_label for it (with its order token) first. If they are NOT returning it, "
+            "call send_return_emails again as it is. No emails were sent."
         )
         ctx.log("guard", rule="check_every_line", unchecked=unchecked, local_only=True)
         ctx.log("tool_result", tool="send_return_emails", result=result)

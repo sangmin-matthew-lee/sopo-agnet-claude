@@ -414,6 +414,36 @@ def test_reply_blocked_until_every_requested_part_is_checked(db_path):
     assert inbox(db_path, "CUSTOMER_INBOX") == []
 
 
+def test_part_the_customer_is_keeping_gets_no_label(db_path):
+    """'Return AB-1234; the XY-2222 is fine.' One reminder, then the reply goes out without a second label."""
+    _add_line(db_path, "ORD-9988", "XY-2222")
+    ctx = ctx_for(db_path, vault={**VAULT, "<PART_TOKEN_2>": "XY-2222"})
+    ctx.requested_parts = {"<PART_TOKEN_1>", "<PART_TOKEN_2>"}
+    verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1)
+    assert send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False).startswith("BLOCKED")
+    assert send_return_emails_impl(ctx, "Your return", "Label <LABEL_TOKEN_1>.", "", False).startswith("SENT")
+    assert db.find_order("ORD-9988", "XY-2222", db_path)["return_label"] is None
+    assert db.rma_lines("UPS-RMA-ORD-9988", db_path) == [("AB-1234", 1)]
+
+
+def test_no_label_or_reply_after_a_hand_off_to_a_person(db_path):
+    from sop_agents.return_agent import escalate_to_human_impl
+    ctx = ctx_for(db_path)
+    assert escalate_to_human_impl(ctx, "customer wants a manager").startswith("ESCALATED")
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_1>", "<PART_TOKEN_1>", 1).startswith("SKIPPED")
+    assert send_return_emails_impl(ctx, "Your return", "Label.", "", False).startswith("SKIPPED")
+    assert db.find_order("ORD-9988", "AB-1234", db_path)["return_label"] is None
+    assert ctx.thread_status == "ESCALATED_TO_HUMAN"
+    assert [e["subject"] for e in inbox(db_path, "CUSTOMER_INBOX")] == ["We've received your message"]
+
+
+def test_later_ineligible_line_keeps_an_issued_label(db_path):
+    ctx = ctx_for(db_path, vault={**VAULT, "<ORDER_TOKEN_2>": "ORD-1111", "<PART_TOKEN_2>": "CD-5678"})
+    ctx.return_state = "LABEL_ISSUED"  # an earlier message got a label
+    assert verify_order_and_create_label_impl(ctx, "<ORDER_TOKEN_2>", "<PART_TOKEN_2>", 1).startswith("INELIGIBLE")
+    assert ctx.return_state == "LABEL_ISSUED"
+
+
 async def test_bulk_return_end_to_end_with_scripted_model(db_path):
     vault = {"<ORDER_TOKEN_1>": "ORD-5555", "<PART_TOKEN_1>": "GH-3456", "<PART_TOKEN_2>": "JK-7890"}
     ctx = ctx_for(db_path, vault=vault)

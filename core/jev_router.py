@@ -343,6 +343,7 @@ def route(
         return RouteDecision("B_ESCALATE", "ESCALATED_TO_HUMAN", [why, detail])
     if (
         return_state in (RETURN_DENIED_STATE, RETURN_APPEAL_STATE)
+        and not awaiting_customer_info  # the customer is answering our question (e.g. another line's order)
         and result.source == "jev"
         and result.spam_probability < SPAM_THRESHOLD
         and (

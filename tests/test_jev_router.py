@@ -235,6 +235,13 @@ def test_denied_return_jev_down_fails_closed_without_appeal_kind():
     assert d.path == "B_ESCALATE" and d.kind is None
 
 
+def test_answer_to_our_question_on_a_denied_thread_is_not_an_appeal():
+    """Bulk: one line denied, another missing its order ID. The customer's answer goes back to the agent."""
+    d = route(result(intent="return", conf=0.9), return_state="DENIED", awaiting_customer_info=True)
+    assert d.path == "C_RETURN_AGENT" and d.kind is None
+    assert route(result(intent="return", conf=0.9), return_state="DENIED").kind == "return_appeal"
+
+
 def test_return_thread_never_switches_to_tech_agent():
     d = route(result(intent="tech_support", conf=0.9), original_intent="return", return_state="LABEL_ISSUED")
     assert d.path == "C_RETURN_AGENT" and any("started as a return" in r for r in d.reasons)

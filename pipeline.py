@@ -320,6 +320,7 @@ async def _process(
             vault=dict(m.vault),
             emit=emit,
             customer_message=m.clean_text,
+            return_state=return_state,  # earlier messages' outcome (e.g. a label already issued)
         )
         ctx, run_agent = return_ctx, lambda: run_return_agent(return_ctx, m.masked_text)
     trace.start("phase3", f"{agent_name} (gpt-4o-mini) thinking…")
