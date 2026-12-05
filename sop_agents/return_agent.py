@@ -22,8 +22,8 @@ from agents import (
 )
 from agents.models.interface import Model
 
-from core import db, labels, mail
-from core.jev_router import PIILeakError
+from core import db, escalation, labels, mail
+from core.jev_router import RETURN_DENIED_STATE, RETURN_ISSUED_STATE, PIILeakError
 from core.masker import TOKEN_RE, add_to_vault, contains_raw_pii, tokens_of, unmask_text
 
 RETURN_WINDOW_DAYS = 30
@@ -58,6 +58,9 @@ class SOPSharedContext:
     label_token: str | None = None  # token of the label issued/reused in this run
     label_pdf: mail.Attachment | None = None  # the sample label sent with the approval email (local only)
     verify_attempted: bool = False  # ownership/eligibility check has run in this turn
+    customer_message: str = ""  # cleaned (unmasked) text of this email: escalations and the engineer's invite
+    return_state: str | None = None  # DENIED | LABEL_ISSUED, saved to thread_vaults.return_state
+    return_note: str | None = None  # short PII-free note for the thread history (e.g. why it was denied)
     step_logs: list[dict[str, Any]] = field(default_factory=list)
     # Optional live-event sink (the UI stream). Receives each log entry as it happens.
     emit: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
@@ -245,6 +248,8 @@ def verify_order_and_create_label_impl(
         )
     if reasons:
         ctx.thread_status = RETURN_DENIED
+        ctx.return_state = RETURN_DENIED_STATE
+        ctx.return_note = "; ".join(reasons)
         result = (
             f"INELIGIBLE: return for {part_token} on {order_token} denied: "
             + "; ".join(reasons)
@@ -275,6 +280,7 @@ def verify_order_and_create_label_impl(
         ),
     )
     ctx.thread_status = RETURN_LABEL_ISSUED
+    ctx.return_state = RETURN_ISSUED_STATE
     ctx.log(
         "label",
         label_token=label_token,
@@ -394,6 +400,32 @@ def send_return_emails_impl(
     return result
 
 
+def escalate_to_human_impl(ctx: SOPSharedContext, reason: str) -> str:
+    """Hand the thread to the customer's account manager: holding reply + unmasked alert."""
+    ctx.log("tool_call", tool="escalate_to_human", args={"reason": reason})
+    if ctx.locked or ctx.thread_status == ESCALATED_TO_HUMAN:
+        result = "SKIPPED: this thread is already with a person; no emails were sent. Just stop."
+        ctx.log("tool_result", tool="escalate_to_human", result=result)
+        return result
+    sender = escalation.Sender.of(ctx.customer_email, ctx.customer_message, ctx.db_path)
+    inboxes, subject = escalation.escalate(
+        ctx.thread_id,
+        sender,
+        ctx.customer_message,
+        [f"agent handed off: {unmask_text(reason, ctx.vault)}"],
+        recipient=db.thread_staff(ctx.thread_id, ctx.db_path)["AM"],
+        db_path=ctx.db_path,
+    )
+    ctx.thread_status = ESCALATED_TO_HUMAN
+    ctx.log("escalated", inboxes=inboxes, subject=subject, local_only=True)
+    result = (
+        "ESCALATED: the account manager was alerted and the customer got a holding reply. "
+        "Do not send any other email; just stop."
+    )
+    ctx.log("tool_result", tool="escalate_to_human", result=result)
+    return result
+
+
 # -----------SDK tools-----------
 
 
@@ -451,6 +483,21 @@ def send_return_emails(
     )
 
 
+@function_tool(failure_error_function=None)
+def escalate_to_human(ctx: RunContextWrapper[SOPSharedContext], reason: str) -> str:
+    """Hand this thread to the customer's account manager (a person). Sends the customer a holding reply.
+
+    Use it when the customer asks to talk to a person, disputes a decision you cannot change, or asks for
+    something your other tools cannot do. Do not send any other email after calling it.
+
+    Args:
+        reason: One short sentence for the account manager. Reference orders/parts only by token.
+    """
+    return guard_tool_result(
+        ctx.context, "escalate_to_human", escalate_to_human_impl(ctx.context, reason)
+    )
+
+
 RETURN_AGENT_INSTRUCTIONS = """\
 You are the Return Specialist for a B2B Sales Operations team.
 
@@ -468,10 +515,14 @@ Procedure:
      label token verbatim (e.g. "Your return label number is <LABEL_TOKEN_1>.") and tell the customer
      that a SAMPLE label PDF is attached for this demo and is not valid for shipping. Never call it a
      real or valid label. Include a one-line sop_summary.
-   - INELIGIBLE: call send_return_emails explaining the reason politely; include a sop_summary.
+   - INELIGIBLE: call send_return_emails explaining the reason politely (name the 30-day return
+     window when that is the reason) and say the account manager can review exceptions; include a
+     sop_summary.
    - NOT_FOUND or MISSING_INFO: call send_return_emails with request_missing_info=true.
    - REJECTED: do nothing else.
 5. Call send_return_emails at most once. Finish with one short sentence describing what you did.
+6. If the customer asks for a person, disputes a decision, or asks for something you cannot do
+   (e.g. technical troubleshooting), call escalate_to_human instead of send_return_emails.
 Start customer emails with "Hi," and no name. Names in the customer's email are usually our staff
 (e.g. "Hi Sarah"); never greet the customer with them.
 Sign customer emails as "Sales Operations Team".
@@ -483,7 +534,7 @@ def build_return_agent(model: str | Model | None = None) -> Agent[SOPSharedConte
         name="Return Agent",
         instructions=RETURN_AGENT_INSTRUCTIONS,
         model=model or RETURN_AGENT_MODEL,
-        tools=[verify_order_and_create_label, send_return_emails],
+        tools=[verify_order_and_create_label, send_return_emails, escalate_to_human],
         # One tool call per model turn, so the ownership check always finishes before any email.
         model_settings=ModelSettings(parallel_tool_calls=False),
     )

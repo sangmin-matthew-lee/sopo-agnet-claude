@@ -236,7 +236,7 @@ def tester_state(tester: dict[str, Any]) -> dict[str, Any]:
     cfg = LiveConfig.from_env()
     with db.get_conn() as conn:
         threads = _rows(conn,
-                        "SELECT thread_id, thread_status, human_roles, updated_at FROM thread_vaults "
+                        "SELECT thread_id, thread_status, human_roles, original_intent, return_state, updated_at FROM thread_vaults "
                         "WHERE source = 'live' AND lower(customer_email) = lower(?) ORDER BY updated_at DESC",
                         (tester["email"],))
         ids = tuple(t["thread_id"] for t in threads)
@@ -259,6 +259,7 @@ def tester_state(tester: dict[str, Any]) -> dict[str, Any]:
         m["attachments"] = files.get(m["id"], [])
     for t in threads:  # who would answer from the AM / engineer tab
         t["staff"] = {role: db.staff_name(email) for role, email in db.thread_staff(t["thread_id"]).items()}
+        t["events"] = db.thread_events(t["thread_id"])  # intents, routes, statuses only (no PII)
     return {
         "tester": {"email": tester["email"], "since": tester["created_at"]},
         "support_address": cfg.support_address,

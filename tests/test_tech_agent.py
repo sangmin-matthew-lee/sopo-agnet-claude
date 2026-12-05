@@ -435,7 +435,7 @@ def test_agent_definition():
     agent = build_tech_agent()
     assert agent.name == "Tech Support Agent" and agent.model == "gpt-4o-mini"
     assert {t.name for t in agent.tools} == {"check_meeting_availability", "book_tech_meeting",
-                                             "send_tech_support_emails"}
+                                             "send_tech_support_emails", "escalate_to_human"}
     for t in agent.tools:
         assert "ctx" not in t.params_json_schema["properties"]
 

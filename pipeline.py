@@ -4,22 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable
 
 Emit = Callable[[dict[str, Any]], None]
 
-from core import db, mail
+from core import db, escalation, mail
+from core.escalation import HOLDING_REPLY, NEW_CONTACT_REPLY, Sender
 from core.mail import usage
 from core import scheduling as sch
 from core.jev_router import (
-    AWAITING_INFO_CONTEXT,
+    INTENT_CONFIDENCE_THRESHOLD,
     NON_SOP,
-    TECH_SCHEDULING_CONTEXT,
+    RETURN_APPEAL,
+    RETURN_APPEAL_STATE,
+    SPAM_THRESHOLD,
     JevResult,
     RouteDecision,
+    build_thread_context,
     classify,
     route,
 )
@@ -40,46 +43,8 @@ from sop_agents.tech_agent import (
     run_tech_agent,
 )
 
-HOLDING_REPLY = (
-    "Thank you for reaching out. Your message has been forwarded to your account manager and you manager will follow up with you as soon as possible.\n\n"
-    "SOPO"
-)
-# For senders with no orders (e.g. a prospect): they have no account manager yet.
-NEW_CONTACT_REPLY = (
-    "Thank you for reaching out to AxMatt Supply. Your message has been forwarded to our team, "
-    "and someone will follow up with you as soon as possible.\n\n"
-    "SOPO"
-)
-
-# Machines: never auto-reply to these (prevents reply loops with other auto-responders).
-_AUTOMATED_LOCALPARTS = re.compile(
-    r"^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|bounces?)([+._-].*)?$", re.IGNORECASE
-)
-_AUTOMATED_BODY = re.compile(
-    r"\b(out of (the )?office|auto(matic)?[- ]?reply|delivery (status notification|has failed|failure)"
-    r"|undeliverable|mail delivery failed)\b",
-    re.IGNORECASE,
-)
-
-
-@dataclass(frozen=True)
-class Sender:
-    """Local facts about who sent the email. Decided in Python, never by an AI model."""
-
-    email: str
-    internal: bool  # a company address: goes to a human, gets no extra privileges
-    automated: bool  # auto-reply / bounce / no-reply: no holding reply, low priority
-    has_orders: bool  # an existing customer (has an account manager)
-
-    @classmethod
-    def of(cls, email: str, clean_text: str) -> "Sender":
-        local, _, domain = email.partition("@")
-        return cls(
-            email=email,
-            internal=domain == db.COMPANY_DOMAIN,
-            automated=bool(_AUTOMATED_LOCALPARTS.match(local) or _AUTOMATED_BODY.search(clean_text)),
-            has_orders=db.customer_has_orders(email),
-        )
+# Re-exported: the sender facts and holding replies live in core.escalation (shared with the agents).
+__all__ = ["HOLDING_REPLY", "NEW_CONTACT_REPLY", "Sender", "process_email", "process_email_stream"]
 
 
 class Trace:
@@ -118,29 +83,13 @@ def _escalate(
     reasons: list[str],
     trace: Trace,
     other_inquiry: bool = False,
+    title: str | None = None,
+    recipient: str | None = None,
 ) -> None:
     """Unmasked alert to SOP AM inbox (+ holding reply to a human sender). No OpenAI call."""
-    if sender.internal:
-        subject = f"[INTERNAL] Message from {sender.email}"
-    elif sender.automated:
-        subject = f"[LOW PRIORITY] Automated message from {sender.email}"
-    elif other_inquiry:
-        subject = f"[ESCALATION] Other inquiry (not return/tech): {sender.email}"
-    else:
-        subject = f"[ESCALATION] Customer needs a human: {sender.email}"
-    if not sender.has_orders and not sender.internal:
-        subject += " (no previous orders)"
-    sop_body = (
-        f"Escalated thread {thread_id} from {sender.email}.\n"
-        f"Reasons: {'; '.join(reasons)}\n\n--- Customer message (unmasked) ---\n{clean_text}"
+    inboxes, subject = escalation.escalate(
+        thread_id, sender, clean_text, reasons, other_inquiry=other_inquiry, title=title, recipient=recipient
     )
-    inboxes = [SOP_EMPLOYEE_INBOX]
-    # The holding reply goes first, so the staff copy of a live thread quotes it.
-    if not (sender.internal or sender.automated):  # colleagues and machines get no holding reply
-        reply = HOLDING_REPLY if sender.has_orders else NEW_CONTACT_REPLY
-        mail.send(thread_id, CUSTOMER_INBOX, sender.email, "We've received your message", reply, best_effort=True)
-        inboxes.append(CUSTOMER_INBOX)
-    mail.send(thread_id, SOP_EMPLOYEE_INBOX, db.SOP_OWNER_EMAIL, subject, sop_body, best_effort=True)
     trace.add("phase2", "Escalated to human", inboxes=inboxes, subject=subject)
 
 
@@ -171,9 +120,23 @@ async def process_email(
 ) -> dict[str, Any]:
     """`source` is fixed when the thread is created: 'live' threads (real email) are answered through
     Resend, every other thread only ever writes to the sandbox inboxes."""
+    before = db.load_thread(thread_id)
     result = await _process(sender_email, thread_id, message_id, body, emit, source)
-    if source == db.LIVE_SOURCE and result["status"] != "DUPLICATE_IGNORED":
-        db.save_trace(thread_id, message_id, result["trace"])  # the tester page's X-Ray
+    if result["status"] != "DUPLICATE_IGNORED":
+        if source == db.LIVE_SOURCE:
+            db.save_trace(thread_id, message_id, result["trace"])  # the tester page's X-Ray
+        after = db.load_thread(thread_id)
+        if after is not None:  # the thread's own timeline: intents, routes, statuses (no PII)
+            db.add_thread_event(
+                thread_id,
+                message_id,
+                intent=result.get("intent"),
+                intent_conf=result.get("intent_confidence"),
+                route=result.get("route"),
+                status_before=before["thread_status"] if before else None,
+                status_after=after["thread_status"],
+                note=result.get("note"),
+            )
     return result
 
 
@@ -211,6 +174,7 @@ async def _process(
             "status": ESCALATED_TO_HUMAN,
             "thread_status": existing["thread_status"],
             "trace": trace.steps,
+            "note": "message from someone other than the thread owner",
         }
 
     prior_vault = existing["vault"] if existing else {}
@@ -236,7 +200,7 @@ async def _process(
         db.save_thread(thread_id, sender_email, m.vault, db.HUMAN_HANDLING, source=source)
         _forward_to_staff(thread_id, sender_email, m.clean_text, existing["human_roles"], trace)
         return {"status": db.HUMAN_HANDLING, "thread_status": db.HUMAN_HANDLING, "thread_id": thread_id,
-                "route": None, "jev_source": None, "trace": trace.steps}
+                "route": None, "jev_source": None, "trace": trace.steps, "note": "forwarded to the person handling it"}
     db.save_thread(thread_id, sender_email, m.vault, "PROCESSING", source=source)
     sender = Sender.of(sender_email, m.clean_text)
     if db.thread_source(thread_id) == db.LIVE_SOURCE and not usage.can_send():
@@ -246,7 +210,7 @@ async def _process(
         _escalate(thread_id, sender, m.clean_text, reasons, trace)
         db.set_thread_status(thread_id, ESCALATED_TO_HUMAN)
         return {"status": ESCALATED_TO_HUMAN, "thread_status": ESCALATED_TO_HUMAN, "thread_id": thread_id,
-                "route": None, "jev_source": None, "trace": trace.steps}
+                "route": None, "jev_source": None, "trace": trace.steps, "note": "email quota used up"}
     if sender.internal or sender.automated or not sender.has_orders:
         trace.add(
             "phase1",
@@ -259,6 +223,8 @@ async def _process(
 
     # Phase 2: Triage - Jev gatekeeper + deterministic router
     prior_status = existing["thread_status"] if existing else None
+    original_intent = existing.get("original_intent") if existing else None
+    return_state = existing.get("return_state") if existing else None
     awaiting = prior_status == AWAITING_CUSTOMER_INFO
 
     # A booked meeting keeps the thread open too: "that time doesn't work" is a reschedule, not spam.
@@ -266,6 +232,7 @@ async def _process(
     if (
         not awaiting
         and not awaiting_tech
+        and original_intent != "return"  # a return thread stays a return thread
         and db.has_upcoming_meeting(sender_email, sch.to_utc_iso(sch.now_local()))
     ):
         # A NEW email from someone with a booked meeting ("I can't make our call") is about that meeting.
@@ -275,12 +242,12 @@ async def _process(
             "Sender has an upcoming tech support meeting → scheduling context",
             local_only=True,
         )
-    thread_context = (
-        AWAITING_INFO_CONTEXT
-        if awaiting
-        else TECH_SCHEDULING_CONTEXT
-        if awaiting_tech
-        else None
+    thread_context = build_thread_context(
+        awaiting_info=awaiting,
+        awaiting_tech=awaiting_tech,
+        original_intent=original_intent,
+        return_state=return_state,
+        prior_status=prior_status,
     )
     trace.start("phase2", "Calling Jev…")
     jev: JevResult = await classify(m.masked_text, thread_context=thread_context)
@@ -291,12 +258,26 @@ async def _process(
         thread_context=thread_context,
         jev=jev.to_dict(),
     )
+    if (
+        original_intent is None
+        and jev.source == "jev"
+        and jev.spam_probability < SPAM_THRESHOLD
+        and jev.intent_confidence >= INTENT_CONFIDENCE_THRESHOLD
+        and jev.intent in ("return", "tech_support", "refund")
+        and not (sender.internal or sender.automated)
+    ):
+        # What the customer first asked for. Kept for the whole thread, whatever happens next.
+        original_intent = jev.intent
+        db.set_original_intent(thread_id, original_intent)
+        trace.add("phase2", f"Original request recorded: {original_intent}", local_only=True)
     decision: RouteDecision = route(
         jev,
         awaiting_customer_info=awaiting,
         awaiting_tech_schedule=awaiting_tech,
         internal_sender=sender.internal,
         automated=sender.automated,
+        original_intent=original_intent,
+        return_state=return_state,
     )
     trace.add("phase2", f"Route → {decision.path}", decision=decision.to_dict())
 
@@ -307,6 +288,12 @@ async def _process(
 
     if decision.path == "B_ESCALATE":
         other = jev.source == "jev" and jev.intent == NON_SOP
+        if decision.kind == RETURN_APPEAL:
+            _escalate(thread_id, sender, m.clean_text, decision.reasons, trace,
+                      title="[ESCALATION] Return appeal after denial", recipient=db.thread_staff(thread_id)["AM"])
+            db.set_return_state(thread_id, RETURN_APPEAL_STATE)
+            db.set_thread_status(thread_id, ESCALATED_TO_HUMAN)
+            return _done(ESCALATED_TO_HUMAN, thread_id, trace, decision, jev, note="return appeal → account manager")
         _escalate(thread_id, sender, m.clean_text, decision.reasons, trace, other_inquiry=other)
         # An auto-reply (e.g. out-of-office) on an open thread must not end that conversation.
         keep = sender.automated and prior_status is not None and prior_status != "PROCESSING"
@@ -343,6 +330,7 @@ async def _process(
             customer_email=sender_email,
             vault=dict(m.vault),
             emit=emit,
+            customer_message=m.clean_text,
         )
         ctx, run_agent = return_ctx, lambda: run_return_agent(return_ctx, m.masked_text)
     trace.start("phase3", f"{agent_name} (gpt-4o-mini) thinking…")
@@ -388,12 +376,19 @@ async def _process(
         status = ESCALATED_TO_HUMAN
 
     db.save_thread(thread_id, sender_email, ctx.vault, status)
+    if ctx.return_state:
+        db.set_return_state(thread_id, ctx.return_state)
     trace.add("phase4", "Thread vault saved", vault=ctx.vault, thread_status=status)
-    return _done(status, thread_id, trace, decision, jev)
+    return _done(status, thread_id, trace, decision, jev, note=ctx.return_note)
 
 
 def _done(
-    status: str, thread_id: str, trace: Trace, decision: RouteDecision, jev: JevResult
+    status: str,
+    thread_id: str,
+    trace: Trace,
+    decision: RouteDecision,
+    jev: JevResult,
+    note: str | None = None,
 ) -> dict[str, Any]:
     return {
         "status": status,
@@ -401,6 +396,9 @@ def _done(
         "thread_id": thread_id,
         "route": decision.path,
         "jev_source": jev.source,
+        "intent": jev.intent if jev.source == "jev" else None,
+        "intent_confidence": jev.intent_confidence if jev.source == "jev" else None,
+        "note": note,
         "trace": trace.steps,
     }
 

@@ -89,7 +89,7 @@
                         </button>
                         <button data-order="45d"
                             class="order-btn bg-slate-600 hover:bg-slate-500 text-white rounded-lg py-2 text-xs font-semibold">
-                            ＋ 주문 만들기<br /><span class="font-normal">배송 45일 전 · 반품 기간 초과</span>
+                            ＋ 주문 만들기<br /><span class="font-normal">배송 45일 전 · 30일 반품 기간 초과</span>
                         </button>
                     </div>
                 </div>
@@ -241,6 +241,25 @@
             };
             const pill = (s) =>
                 `<span class="rounded px-1.5 py-0.5 text-[11px] font-semibold ${STATUS[s] || "bg-slate-100"}">${esc(s)}</span>`;
+            const INTENT = {
+                return: ["반품", "bg-orange-100 text-orange-800"],
+                tech_support: ["기술 지원", "bg-sky-100 text-sky-800"],
+                refund: ["환불", "bg-fuchsia-100 text-fuchsia-800"],
+            };
+            const RETURN_STATE = { DENIED: "반품 거절됨", LABEL_ISSUED: "반품 라벨 발급", APPEAL_ESCALATED: "거절 후 이의 → 담당자" };
+            // What the customer first asked for, shown before the current status (it never changes).
+            const originPill = (t) => {
+                if (!t.original_intent) return "";
+                const [label, cls] = INTENT[t.original_intent] || [t.original_intent, "bg-slate-100"];
+                const rs = t.return_state ? ` · ${RETURN_STATE[t.return_state] || t.return_state}` : "";
+                return `<span class="rounded px-1.5 py-0.5 text-[11px] font-semibold ${cls}" title="고객의 처음 요청">처음 요청: ${esc(label)}${esc(rs)}</span>`;
+            };
+            const timeline = (t) =>
+                (t.events || []).length
+                    ? `<details class="text-[11px] text-slate-500"><summary class="cursor-pointer">진행 기록 ${t.events.length}건</summary><ol class="mt-1 space-y-0.5 pl-4 list-decimal">${t.events
+                          .map((e) => `<li><span class="text-slate-400">${esc(when(e.at))}</span> ${esc((INTENT[e.intent] || [e.intent || "?"])[0])} → ${esc(e.status_after || "")}${e.note ? ` <span class="text-slate-400">(${esc(e.note)})</span>` : ""}</li>`)
+                          .join("")}</ol></details>`
+                    : "";
             const ageDays = (iso) => (Date.now() - new Date(iso).getTime()) / 86400000;
 
             function scenarios(orders) {
@@ -341,7 +360,8 @@
                 const name = t.staff[role];
                 const key = `reply-${t.thread_id}-${role}`;
                 return `<div class="border rounded-lg p-2 space-y-2">
-                    <div class="flex justify-between items-center text-xs"><span class="font-mono">${esc(t.thread_id)}</span>${pill(t.thread_status)}</div>
+                    <div class="flex justify-between items-center gap-1 text-xs"><span class="font-mono">${esc(t.thread_id)}</span><span class="flex gap-1">${originPill(t)}${pill(t.thread_status)}</span></div>
+                    ${timeline(t)}
                     ${human ? `<p class="text-[12px] text-violet-800 bg-violet-50 rounded px-2 py-1">👤 사람이 처리 중: 에이전트는 이 스레드에 답하지 않습니다.</p>` : ""}
                     ${mails.map((m) => mailCard(m, "실제로 수신된 메일", `in-${m.id}`)).join("")}
                     <textarea data-key="${esc(key)}" id="${esc(key)}" rows="3" class="w-full border rounded p-2 text-[13px]"
@@ -486,7 +506,7 @@
                     : `<p class="text-xs text-slate-400">아직 주문이 없습니다. 아래 버튼으로 만들어 보세요.</p>`;
                 $("threads").innerHTML = s.threads.length
                     ? s.threads
-                          .map((t) => `<div class="flex justify-between border rounded px-2 py-1.5"><span class="font-mono">${esc(t.thread_id)}</span>${pill(t.thread_status)}</div>`)
+                          .map((t) => `<div class="border rounded px-2 py-1.5"><div class="flex justify-between gap-1"><span class="font-mono">${esc(t.thread_id)}</span><span class="flex gap-1">${originPill(t)}${pill(t.thread_status)}</span></div>${timeline(t)}</div>`)
                           .join("")
                     : `<p class="text-slate-400">아직 대화가 없습니다.</p>`;
                 renderScenarios(s);

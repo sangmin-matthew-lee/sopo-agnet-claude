@@ -385,3 +385,16 @@ def test_new_session_needs_confirmation_and_a_valid_link(client):
         assert client.post(f"/t/{ta}/new-session", json=body).status_code in (400, 422)
     assert client.post("/t/not-a-token/new-session", json={"confirm": "NEW SESSION"}).status_code == 404
     assert len(client.get(f"/t/{ta}/state").json()["orders"]) == 1
+
+
+def test_state_shows_original_request_and_timeline(client):
+    token = token_of(register(client, "a@gmail.com"))
+    db.save_thread("live-h", "a@gmail.com", {}, "MEETING_CONFIRMED", source="live")
+    db.set_original_intent("live-h", "return")
+    db.set_original_intent("live-h", "tech_support")  # set once: ignored
+    db.set_return_state("live-h", "DENIED")
+    db.add_thread_event("live-h", "m1", intent="return", intent_conf=0.9, route="C_RETURN_AGENT",
+                        status_before=None, status_after="RETURN_DENIED", note="outside window")
+    t = client.get(f"/t/{token}/state").json()["threads"][0]
+    assert t["original_intent"] == "return" and t["return_state"] == "DENIED"
+    assert [e["status_after"] for e in t["events"]] == ["RETURN_DENIED"]

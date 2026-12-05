@@ -207,3 +207,60 @@ def test_tech_scheduling_reply_still_guarded():
     assert route(result(intent="tech_support", score=1.9), awaiting_tech_schedule=True).path == "B_ESCALATE"
     # A return reply on a tech thread is not silently treated as scheduling.
     assert route(result(intent="return", conf=0.9), awaiting_tech_schedule=True).path == "C_RETURN_AGENT"
+
+
+# ------------------------------------------------- feedback: denied returns, thread origin
+
+@pytest.mark.parametrize("kw", [
+    dict(intent="return", conf=0.9),
+    dict(intent="tech_support", conf=0.9),  # "it arrived broken" after a denial
+    dict(intent="refund", conf=0.9),
+    dict(intent="human_needed", conf=0.9),  # "is there someone who can help?"
+    dict(intent="non_sop", conf=0.9, score=1.8),
+])
+@pytest.mark.parametrize("state", ["DENIED", "APPEAL_ESCALATED"])
+def test_reply_on_denied_return_goes_to_account_manager(kw, state):
+    from core.jev_router import RETURN_APPEAL
+    d = route(result(**kw), original_intent="return", return_state=state)
+    assert d.path == "B_ESCALATE" and d.kind == RETURN_APPEAL
+
+
+def test_denied_return_spam_still_blocked():
+    assert route(result(intent="return", spam=0.9), return_state="DENIED").path == "A_BLOCK"
+
+
+def test_denied_return_jev_down_fails_closed_without_appeal_kind():
+    from core.jev_router import fail_closed
+    d = route(fail_closed("fallback_api_error"), return_state="DENIED")
+    assert d.path == "B_ESCALATE" and d.kind is None
+
+
+def test_return_thread_never_switches_to_tech_agent():
+    d = route(result(intent="tech_support", conf=0.9), original_intent="return", return_state="LABEL_ISSUED")
+    assert d.path == "C_RETURN_AGENT" and any("started as a return" in r for r in d.reasons)
+    d = route(result(intent="tech_support", conf=0.9), original_intent="return", awaiting_customer_info=True)
+    assert d.path == "C_RETURN_AGENT"
+    # A tech thread still goes to tech, and a furious reply still escalates.
+    assert route(result(intent="tech_support", conf=0.9), original_intent="tech_support").path == "C_TECH_AGENT"
+    assert route(result(intent="tech_support", score=1.9), original_intent="return").path == "B_ESCALATE"
+
+
+def test_thread_context_by_state():
+    from core.jev_router import (
+        AWAITING_INFO_CONTEXT, ESCALATED_CONTEXT, RETURN_DENIED_CONTEXT, RETURN_THREAD_CONTEXT,
+        TECH_SCHEDULING_CONTEXT, build_thread_context,
+    )
+    from core.masker import contains_raw_pii
+    assert build_thread_context() is None
+    assert build_thread_context(awaiting_info=True, original_intent="return") == AWAITING_INFO_CONTEXT
+    assert build_thread_context(awaiting_tech=True) == TECH_SCHEDULING_CONTEXT
+    assert build_thread_context(original_intent="return", return_state="DENIED") == RETURN_DENIED_CONTEXT
+    both = build_thread_context(original_intent="return", prior_status="ESCALATED_TO_HUMAN")
+    assert both == f"{RETURN_THREAD_CONTEXT} {ESCALATED_CONTEXT}"
+    assert not contains_raw_pii(both)
+
+
+def test_intent_criteria_cover_human_request_and_shipping_damage():
+    from core.jev_router import QUESTIONS
+    c = QUESTIONS["intent"]["criteria"]
+    assert "someone who can help" in c["human_needed"] and "damaged" in c["return"]

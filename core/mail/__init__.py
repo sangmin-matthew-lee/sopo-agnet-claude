@@ -49,6 +49,10 @@ def send(
     """
     if inbox_type == "CUSTOMER_INBOX" and author == AGENT:  # staff replies keep their own greeting
         body = fix_greeting(body, first_name(threads.customer_name(thread_id, db_path)))
+    elif inbox_type != "CUSTOMER_INBOX":  # staff see what the customer first asked for, not only the last step
+        header = threads.history_header(thread_id, db_path)
+        if header:
+            body = f"{header}\n\n{body}"
     email = OutboundEmail(thread_id, inbox_type, recipient, subject, body, author, attachments)
     result = transport_for(thread_id, db_path).send(email, db_path)
     if result.status not in (SENT, SIMULATED) and not best_effort:
